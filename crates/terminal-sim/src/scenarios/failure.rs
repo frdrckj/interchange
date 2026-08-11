@@ -139,3 +139,90 @@ pub async fn chain_fail(term: &mut Terminal, sale: &Sale) -> Result<Message> {
     }
     Ok(advice)
 }
+
+/// More than the cardholder has. The switch should say 51 and mean it.
+pub async fn insufficient_funds(term: &mut Terminal) -> Result<()> {
+    // The Amex test card maps to the thinly funded account. Fifty dollars is
+    // well inside the daily limit and well outside its balance, so the decline
+    // is about money rather than policy.
+    let sale = Sale {
+        mcc: 5999,
+        amount_minor: 5_000,
+        card: crate::pans::Card::Amex,
+        ..Sale::default()
+    };
+    let now = Utc::now();
+    let stan = term.next_stan();
+    let reference = rrn(&stan, now);
+    let r = term
+        .exchange_matching(&auth_request(&sale, &stan, &reference, now)?)
+        .await?;
+    match r.text(39) {
+        Some("51") => Ok(()),
+        Some("00") => bail!("the switch approved more money than exists"),
+        other => bail!("expected DE 39 51, got {other:?}"),
+    }
+}
+
+/// The same RRN presented twice. The second must not be approved again.
+pub async fn duplicate_rrn(term: &mut Terminal) -> Result<()> {
+    let sale = Sale {
+        mcc: 5999,
+        amount_minor: 100,
+        ..Sale::default()
+    };
+    let now = Utc::now();
+    let stan = term.next_stan();
+    let reference = rrn(&stan, now);
+    let request = auth_request(&sale, &stan, &reference, now)?;
+
+    let first = term.exchange_matching(&request).await?;
+    if first.text(39) != Some("00") {
+        bail!("the first should be approved, got {:?}", first.text(39));
+    }
+
+    let second = term.exchange_matching(&request).await?;
+    if second.text(39) == Some("00") {
+        bail!("the same authorization was approved twice");
+    }
+    Ok(())
+}
+
+/// Bytes that are not a message. The switch has to survive them and keep
+/// answering, which is the only thing worth asserting.
+pub async fn malformed(target: std::net::SocketAddr, spec: iso8583::Spec) -> Result<()> {
+    use futures::SinkExt;
+
+    for junk in [
+        b"not an iso message at all".to_vec(),
+        vec![0xff, 0xfe, 0xfd],
+        b"0100".to_vec(),
+        b"0100ZZZZZZZZZZZZZZZZ".to_vec(),
+        // Bit 1 set, no secondary bitmap behind it.
+        b"01008000000000000000".to_vec(),
+        // A length prefix claiming far more than follows.
+        b"01004000000000000000194111".to_vec(),
+        Vec::new(),
+    ] {
+        let sock = tokio::net::TcpStream::connect(target).await?;
+        let mut framed = tokio_util::codec::Framed::new(sock, switch::frame::codec());
+        framed.send(bytes::Bytes::from(junk)).await?;
+    }
+
+    // Still serving.
+    let mut term = Terminal::connect(target, spec, "12345678901").await?;
+    let sale = Sale {
+        mcc: 5999,
+        amount_minor: 100,
+        ..Sale::default()
+    };
+    let now = Utc::now();
+    let stan = term.next_stan();
+    let r = term
+        .exchange_matching(&auth_request(&sale, &stan, &rrn(&stan, now), now)?)
+        .await?;
+    if r.text(39) != Some("00") {
+        bail!("the switch stopped working after junk: {:?}", r.text(39));
+    }
+    Ok(())
+}

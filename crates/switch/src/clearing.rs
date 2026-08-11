@@ -191,6 +191,7 @@ mod tests {
             transmission: "0811120000".into(),
             captured_minor: 0,
             confirmed: true,
+            confirmed_block: Some(100),
             closed: false,
         }
     }

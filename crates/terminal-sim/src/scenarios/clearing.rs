@@ -183,7 +183,6 @@ pub async fn yen_purchase(term: &mut Terminal) -> Result<()> {
         currency: 392,
         amount_minor: 1234,
         mcc: 5999,
-        card: Card::Amex,
         ..Sale::default()
     };
     let (_, cleared) = auth_then_clear(term, &sale, 1234).await?;

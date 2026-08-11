@@ -1517,10 +1517,12 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "async-trait",
+ "hex",
  "serde",
  "thiserror",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

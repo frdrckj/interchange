@@ -17,6 +17,11 @@ enum Cmd {
     Scenario { name: String },
     /// List the scenarios this build knows about.
     List,
+    /// Sustained traffic, reporting round trip latency at the socket.
+    Flood {
+        #[arg(long, default_value_t = 2000)]
+        count: usize,
+    },
 }
 
 #[tokio::main]
@@ -34,6 +39,10 @@ async fn main() -> Result<()> {
             for s in terminal_sim::scenarios::ALL {
                 println!("{s}");
             }
+            Ok(())
+        }
+        Cmd::Flood { count } => {
+            terminal_sim::scenarios::flood::run(args.target, count).await?;
             Ok(())
         }
         Cmd::Scenario { name } => {

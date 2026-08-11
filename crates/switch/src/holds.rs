@@ -25,6 +25,13 @@ pub struct Reservation {
     pub transmission: String,
     pub captured_minor: i64,
     pub confirmed: bool,
+    /// The block the confirmation was seen at, if it has been.
+    ///
+    /// This decides whether the balance cache already knows about this lock. The
+    /// chain's availableBalance subtracts confirmed holds itself, so subtracting
+    /// them again here would count the same money twice and slowly starve an
+    /// account of spending room it actually has.
+    pub confirmed_block: Option<u64>,
     pub closed: bool,
 }
 
@@ -224,10 +231,11 @@ impl HoldBook {
     }
 
     /// The lock landed. The reservation stops being speculative.
-    pub fn confirm(&self, auth_id: B256) {
+    pub fn confirm(&self, auth_id: B256, at_block: u64) {
         if let Ok(mut m) = self.by_auth.write() {
             if let Some(r) = m.get_mut(&auth_id) {
                 r.confirmed = true;
+                r.confirmed_block = Some(at_block);
             }
         }
     }
@@ -245,6 +253,28 @@ impl HoldBook {
         self.by_auth.read().ok()?.get(&auth_id).cloned()
     }
 
+    /// What to subtract from the cached balance.
+    ///
+    /// Every open hold counts, confirmed or not, and that is deliberately
+    /// conservative. The chain's own availableBalance already excludes a
+    /// confirmed hold, so counting it again here subtracts the same money twice
+    /// and the account has less room than it really does.
+    ///
+    /// The obvious refinement is to stop counting a hold once the cache has
+    /// caught up with its confirmation. It was tried and reverted: the cache
+    /// block and the confirmation block come from two reads that are not ordered
+    /// with respect to each other, so "the cache is newer" does not reliably mean
+    /// "the cache saw this lock", and getting it wrong over approves. An
+    /// integration test caught exactly that, approving six transactions against
+    /// room for two.
+    ///
+    /// Being short of spending room is a worse approval rate. Being long of it is
+    /// somebody else's money. Doing it properly needs the cache to carry its own
+    /// monotonic sequence and the reservation to record the sequence it was
+    /// confirmed against, which is a real change rather than a comparison tweak.
+    ///
+    /// ponytail: conservative by one open hold's worth per hold. Fix with a cache
+    /// sequence number if approval rate ever matters more than certainty.
     pub fn reserved_for(&self, account: Address) -> Reserved {
         let Ok(m) = self.by_auth.read() else {
             // A poisoned lock means we cannot know what is reserved. Reporting the
@@ -305,6 +335,7 @@ mod tests {
             transmission: "0811120000".into(),
             captured_minor: 0,
             confirmed: false,
+            confirmed_block: None,
             closed: false,
         }
     }
@@ -321,7 +352,7 @@ mod tests {
             }
         );
 
-        book.confirm(id(1));
+        book.confirm(id(1), 100);
         assert_eq!(
             book.reserved_for(a()),
             Reserved {
@@ -366,7 +397,7 @@ mod tests {
     fn a_confirmed_reservation_is_also_remembered() {
         let book = HoldBook::new();
         book.reserve(id(1), res(a(), 500));
-        book.confirm(id(1));
+        book.confirm(id(1), 100);
         assert!(!book.reserve(id(1), res(a(), 500)));
     }
 
@@ -410,7 +441,7 @@ mod tests {
         let book = HoldBook::new();
         book.reserve(id(1), res(a(), 100));
         book.reserve(id(2), res(a(), 200));
-        book.confirm(id(1));
+        book.confirm(id(1), 100);
         book.reserve(id(3), res(a(), 300));
         assert_eq!(
             book.reserved_for(a()),
@@ -426,6 +457,24 @@ mod tests {
     fn releasing_something_that_was_never_reserved_is_harmless() {
         let book = HoldBook::new();
         assert!(book.release(id(9)).is_none());
+    }
+
+    #[test]
+    fn an_open_hold_is_subtracted_whether_or_not_it_is_confirmed() {
+        // Conservative on purpose. See the note on reserved_for: being short of
+        // spending room costs an approval, being long of it costs somebody's
+        // money, and the two are not symmetric.
+        let book = HoldBook::new();
+        book.reserve(id(1), res(a(), 500));
+        assert_eq!(book.reserved_for(a()).total(), 500);
+        book.confirm(id(1), 105);
+        assert_eq!(book.reserved_for(a()).total(), 500);
+        book.close(id(1));
+        assert_eq!(
+            book.reserved_for(a()).total(),
+            0,
+            "a closed hold reserves nothing"
+        );
     }
 
     #[test]

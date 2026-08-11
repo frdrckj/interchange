@@ -171,8 +171,21 @@ pub async fn serve_connection(sock: TcpStream, ctx: Arc<Context>) -> std::io::Re
                 }
             }
 
+            // Hand settlement off rather than waiting for it. The permit this
+            // task holds gates how many messages the link may have in flight,
+            // and a chain write is a thousand times a decision: holding the
+            // permit through one would make authorization throughput a function
+            // of chain throughput.
             for job in outcome.after {
-                settle(&ctx, job, &tx).await;
+                match &ctx.settle_tx {
+                    Some(q) => {
+                        if q.send((job, tx.clone())).await.is_err() {
+                            error!("settlement queue is closed, chain work dropped");
+                        }
+                    }
+                    // No queue configured, so settle here. Tests use this.
+                    None => settle(&ctx, job, &tx).await,
+                }
             }
         });
     }

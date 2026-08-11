@@ -25,9 +25,14 @@ pub struct Terminal {
 ///
 /// Two terminals each starting at one would issue the same STANs, and since the
 /// RRN is built from the STAN they would issue the same RRNs too. The switch
-/// would rightly see the second as a replay of the first. Sharing the counter
-/// across the process is what a real acquirer link does.
-static ACQUIRER_STAN: LazyLock<AtomicU32> = LazyLock::new(|| AtomicU32::new(1));
+/// would rightly see the second as a replay of the first.
+///
+/// It starts somewhere random rather than at one for the same reason. A real
+/// acquirer persists this counter across restarts; a simulator that reset to one
+/// every time it was invoked would collide with its own previous run, which is
+/// exactly what happened before this was added.
+static ACQUIRER_STAN: LazyLock<AtomicU32> =
+    LazyLock::new(|| AtomicU32::new(rand::random::<u32>() % 900_000));
 
 impl Terminal {
     pub async fn connect(addr: SocketAddr, spec: Spec, acquirer_id: &str) -> Result<Self> {
