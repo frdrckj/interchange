@@ -3916,13 +3916,18 @@ dependencies = [
 name = "recon"
 version = "0.1.0"
 dependencies = [
+ "alloy",
  "anyhow",
+ "chain",
  "chrono",
  "clap",
  "iso8583",
  "ledger",
  "serde",
  "serde_json",
+ "switch",
+ "tempfile",
+ "terminal-sim",
  "thiserror",
  "tokio",
 ]

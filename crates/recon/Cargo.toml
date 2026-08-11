@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 iso8583.workspace = true
+chain.workspace = true
+terminal-sim = { path = "../terminal-sim" }
 ledger.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
@@ -16,6 +18,11 @@ serde_json.workspace = true
 chrono.workspace = true
 clap.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+switch = { path = "../switch" }
+alloy.workspace = true
 
 [lints]
 workspace = true
