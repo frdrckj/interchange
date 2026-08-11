@@ -26,11 +26,22 @@ report() {
 offenders=$(git ls-files | grep -v '^\.env\.example$' | grep -E "$INTERNAL_RE")
 [ -n "$offenders" ] && report "internal-only paths are tracked:" "$offenders"
 
-# A bare 64-hex blob is an EVM private key. Lockfiles and the codec's golden hex
-# fixtures are legitimately long hex, so skip those.
-offenders=$(git grep -lIE '(^|[^0-9a-fA-Fx])(0x)?[0-9a-fA-F]{64}([^0-9a-fA-F]|$)' -- \
-  ':!*.lock' ':!*.hex' ':!*golden*' ':!contracts/out' 2>/dev/null)
-[ -n "$offenders" ] && report "looks like an EVM private key:" "$offenders"
+# An EVM private key. Bare 64-hex is not enough on its own: keccak hashes,
+# storage slots and transaction hashes all look like that, and a check that
+# fires on every one of them is a check somebody eventually disables. What
+# matters is 64 hex assigned to something key shaped.
+KEYISH='(private[_-]?key|privkey|secret[_-]?key|signing[_-]?key|mnemonic|deployer[_-]?key)'
+offenders=$(git grep -lIiE "${KEYISH}[\"'[:space:]]*[:=][[:space:]]*[\"']?(0x)?[0-9a-fA-F]{64}" 2>/dev/null)
+[ -n "$offenders" ] && report "private key assigned in a tracked file:" "$offenders"
+
+offenders=$(git grep -lIiE -- "--private-key[[:space:]]+(0x)?[0-9a-fA-F]{64}" 2>/dev/null)
+[ -n "$offenders" ] && report "private key on a command line:" "$offenders"
+
+# Known blind spot: 64 hex assigned to a variable with a neutral name reads
+# exactly like a keccak hash and is not flagged. The paths that actually carry
+# key material are covered instead. The delegate key only ever arrives through
+# INTERCHANGE_DELEGATE_KEY in the environment, .env is ignored and checked
+# above, and no code in this repo reads a key from a tracked file.
 
 offenders=$(git grep -lI 'BEGIN [A-Z ]*PRIVATE KEY' 2>/dev/null)
 [ -n "$offenders" ] && report "PEM private key:" "$offenders"

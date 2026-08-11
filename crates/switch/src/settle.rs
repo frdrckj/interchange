@@ -1,0 +1,242 @@
+use crate::handler::{AfterResponse, Context};
+use chain::{ChainClient, TxFailure};
+use std::time::Duration;
+use tracing::{error, info, warn};
+
+/// How hard to retry a chain write that failed for transport reasons.
+#[derive(Debug, Clone, Copy)]
+pub struct RetryPolicy {
+    pub attempts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            attempts: 4,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(5),
+        }
+    }
+}
+
+/// What happened to a hold after the acquirer was already told yes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettleOutcome {
+    /// The lock landed. The reservation is real now.
+    Confirmed { attempts: u32 },
+    /// It will never land. The acquirer has an approval we cannot back.
+    Exposed { reason: String, attempts: u32 },
+}
+
+/// Submit the lock a decision asked for, and deal with it not landing.
+///
+/// This runs strictly after the 0110 is on the wire, which means every failure
+/// here is a failure the acquirer has already been told will not happen. There
+/// is no way to take the approval back, so the job is to bound the damage and
+/// make sure it is visible: mark the hold, count it, log it loudly, and leave it
+/// somewhere reconciliation will find it.
+pub async fn submit_lock(
+    chain: &dyn ChainClient,
+    retry: RetryPolicy,
+    job: &AfterResponse,
+) -> SettleOutcome {
+    let AfterResponse::SubmitLock {
+        auth_id,
+        account,
+        amount_token,
+        expiry_unix,
+        mcc,
+        rrn,
+        ..
+    } = job;
+
+    let mut backoff = retry.initial_backoff;
+
+    for attempt in 1..=retry.attempts {
+        match chain
+            .lock(*auth_id, *account, *amount_token, *expiry_unix, *mcc)
+            .await
+        {
+            Ok(tx) => {
+                info!(%rrn, tx = %tx, attempt, "lock confirmed");
+                return SettleOutcome::Confirmed { attempts: attempt };
+            }
+            Err(e @ TxFailure::Reverted(_)) => {
+                // The contract said no and will say no again. Retrying would
+                // burn gas to learn nothing.
+                return SettleOutcome::Exposed {
+                    reason: e.reason().to_string(),
+                    attempts: attempt,
+                };
+            }
+            Err(e @ TxFailure::Transient(_)) => {
+                if attempt == retry.attempts {
+                    return SettleOutcome::Exposed {
+                        reason: e.reason().to_string(),
+                        attempts: attempt,
+                    };
+                }
+                warn!(%rrn, attempt, error = %e, "lock failed, retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(retry.max_backoff);
+            }
+        }
+    }
+
+    SettleOutcome::Exposed {
+        reason: "retries exhausted".into(),
+        attempts: retry.attempts,
+    }
+}
+
+/// Run the chain half of an approval and record what happened.
+pub async fn settle(ctx: &Context, job: AfterResponse) {
+    let AfterResponse::SubmitLock {
+        auth_id,
+        amount_token,
+        rrn,
+        stan,
+        ..
+    } = &job;
+    let (auth_id, rrn, stan, amount_token) = (*auth_id, rrn.clone(), stan.clone(), *amount_token);
+
+    let Some(chain) = ctx.chain.as_ref() else {
+        // No chain wired up. Leaving the reservation in place would slowly starve
+        // the account, so it goes.
+        ctx.holds.release(auth_id);
+        return;
+    };
+
+    match submit_lock(chain.as_ref(), ctx.retry, &job).await {
+        SettleOutcome::Confirmed { .. } => {
+            ctx.holds.confirm(auth_id);
+        }
+        SettleOutcome::Exposed { reason, attempts } => {
+            // Spec section 5.3. The acquirer holds an approval nothing backs.
+            ctx.exposure
+                .record(auth_id, amount_token, &rrn, &stan, &reason);
+            // The reservation was speculative and the speculation lost, so the
+            // room goes back. The exposure is tracked separately, because it is
+            // not a reservation, it is a loss.
+            ctx.holds.release(auth_id);
+            error!(
+                %rrn,
+                %stan,
+                auth_id = %auth_id,
+                amount_token,
+                attempts,
+                reason = %reason,
+                "APPROVED BUT NOT LOCKED: exposure recorded"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+mod tests {
+    use super::*;
+    use alloy::primitives::Address;
+    use chain::auth_id;
+    use chain::mock::{Fault, MockChainClient};
+
+    fn fast() -> RetryPolicy {
+        RetryPolicy {
+            attempts: 4,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(4),
+        }
+    }
+
+    fn job(auth: alloy::primitives::B256, amount: u128) -> AfterResponse {
+        AfterResponse::SubmitLock {
+            auth_id: auth,
+            account: Address::repeat_byte(0x44),
+            amount_token: amount,
+            expiry_unix: 1_790_000_000,
+            mcc: 5812,
+            rrn: "622307000042".into(),
+            stan: "000042".into(),
+            auth_code: "A1B2C3".into(),
+            amount_minor: 1234,
+            currency: 840,
+            pan_token: crate::token::tokenize(
+                "4111111111111111",
+                b"0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clean_lock_confirms_first_time() {
+        let c = MockChainClient::new().with_balance(Address::repeat_byte(0x44), 1_000_000);
+        let id = auth_id("622307000042", "000042", "12345678901");
+        assert_eq!(
+            submit_lock(&c, fast(), &job(id, 500)).await,
+            SettleOutcome::Confirmed { attempts: 1 }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revert_is_not_retried() {
+        // Retrying a revert wastes time the exposure report could have had.
+        let c = MockChainClient::new().with_balance(Address::repeat_byte(0x44), 1_000_000);
+        let id = auth_id("622307000042", "000042", "12345678901");
+        c.fail_lock(id, Fault::Revert("InsufficientAvailable".into()));
+
+        let out = submit_lock(&c, fast(), &job(id, 500)).await;
+        match out {
+            SettleOutcome::Exposed { attempts, reason } => {
+                assert_eq!(attempts, 1, "a revert must be tried exactly once");
+                assert!(reason.contains("InsufficientAvailable"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(c.submission_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_retried_and_can_recover() {
+        let c = MockChainClient::new().with_balance(Address::repeat_byte(0x44), 1_000_000);
+        let id = auth_id("622307000042", "000042", "12345678901");
+        c.fail_lock(id, Fault::TransientTimes(2));
+
+        assert_eq!(
+            submit_lock(&c, fast(), &job(id, 500)).await,
+            SettleOutcome::Confirmed { attempts: 3 }
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_failures_that_never_clear_end_as_an_exposure() {
+        let c = MockChainClient::new().with_balance(Address::repeat_byte(0x44), 1_000_000);
+        let id = auth_id("622307000042", "000042", "12345678901");
+        c.fail_lock(id, Fault::TransientTimes(99));
+
+        let out = submit_lock(&c, fast(), &job(id, 500)).await;
+        match out {
+            SettleOutcome::Exposed { attempts, .. } => assert_eq!(attempts, 4),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(c.submission_count(), 4, "one submission per attempt");
+    }
+
+    #[tokio::test]
+    async fn an_insufficient_balance_onchain_becomes_an_exposure_not_a_retry_loop() {
+        // The withdrawal race: the user moved their money between our read and
+        // our write. The contract reverts, and there is nothing to retry.
+        let c = MockChainClient::new().with_balance(Address::repeat_byte(0x44), 100);
+        let id = auth_id("622307000042", "000042", "12345678901");
+        let out = submit_lock(&c, fast(), &job(id, 5_000)).await;
+        match out {
+            SettleOutcome::Exposed { attempts, reason } => {
+                assert_eq!(attempts, 1);
+                assert!(reason.contains("InsufficientAvailable"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

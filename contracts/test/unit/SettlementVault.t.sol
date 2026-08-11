@@ -168,8 +168,10 @@ contract SettlementVaultTest is BaseTest {
         assertEq(token.balanceOf(recipient), 58 * ONE_DOLLAR);
         assertEq(vault.balanceOf(alice), 42 * ONE_DOLLAR);
         assertEq(vault.totalHeld(alice), 0, "the hold is fully consumed");
-        // Not at the ceiling yet, so the hold stays open for a second message.
-        assertEq(uint8(vault.holds(AUTH).status), uint8(HoldStatus.Active));
+        // The authorized amount has settled, so the hold closes. Leaving it open
+        // on its unused tolerance would keep a claim on the account that
+        // totalHeld does not show. See HoldClosure.t.sol.
+        assertEq(uint8(vault.holds(AUTH).status), uint8(HoldStatus.Captured));
     }
 
     function test_captureAboveToleranceReverts() public {

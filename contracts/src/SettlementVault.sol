@@ -136,7 +136,7 @@ contract SettlementVault is ISettlementVault {
     /// @notice The most this hold may ever capture in total, tolerance included.
     function maxCapture(bytes32 authId) public view returns (uint256) {
         Hold storage h = _holds[authId];
-        return _maxCapture(h.amount, h.mcc);
+        return _applyTolerance(h.amount, h.toleranceBps);
     }
 
     // ------------------------------------------------------------ delegate
@@ -165,6 +165,7 @@ contract SettlementVault is ISettlementVault {
             capturedTotal: 0,
             expiry: expiry,
             mcc: mcc,
+            toleranceBps: policy.toleranceBps(mcc),
             status: HoldStatus.Active
         });
 
@@ -172,10 +173,17 @@ contract SettlementVault is ISettlementVault {
     }
 
     /// @notice Settle part or all of a hold to the settlement recipient.
-    /// @dev Several captures may run against one hold. The hold closes when
-    /// nothing further could be captured, which is the tolerance ceiling rather
-    /// than the authorized amount, so a restaurant can clear the meal and the
-    /// tip as two messages.
+    /// @dev Several captures may run against one hold, which is how a split
+    /// shipment clears. The hold closes as soon as the authorized amount has
+    /// been settled in full.
+    ///
+    /// Closing at the authorized amount rather than at the tolerance ceiling
+    /// matters. A hold left open past full settlement keeps a claim on the
+    /// account that `totalHeld` does not show, so `availableBalance` would
+    /// report money as free while the delegate could still reach it, for as long
+    /// as the hold lives. A tip arrives as one clearing above the authorized
+    /// amount, not as a second message weeks later, and a merchant that really
+    /// needs more sends an incremental authorization.
     function capture(bytes32 authId, uint256 amount) external onlyDelegate {
         if (amount == 0) revert ZeroAmount();
         Hold storage h = _holds[authId];
@@ -184,7 +192,7 @@ contract SettlementVault is ISettlementVault {
         if (block.timestamp > h.expiry) revert HoldExpired(authId);
 
         uint256 newTotal = h.capturedTotal + amount;
-        uint256 ceiling = _maxCapture(h.amount, h.mcc);
+        uint256 ceiling = _applyTolerance(h.amount, h.toleranceBps);
         if (newTotal > ceiling) revert ExceedsCaptureTolerance(newTotal, ceiling);
 
         address account = h.account;
@@ -208,7 +216,7 @@ contract SettlementVault is ISettlementVault {
         balanceOf[account] -= amount;
 
         h.capturedTotal = newTotal;
-        if (newTotal == ceiling) {
+        if (newTotal >= h.amount) {
             h.status = HoldStatus.Captured;
         }
 
@@ -250,8 +258,7 @@ contract SettlementVault is ISettlementVault {
         totalHeld[h.account] -= returned;
     }
 
-    function _maxCapture(uint256 amount, uint16 mcc) private view returns (uint256) {
-        uint256 bps = uint256(policy.toleranceBps(mcc));
-        return (amount * (BPS + bps)) / BPS;
+    function _applyTolerance(uint256 amount, uint16 bps) private pure returns (uint256) {
+        return (amount * (BPS + uint256(bps))) / BPS;
     }
 }

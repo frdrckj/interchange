@@ -5,11 +5,11 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use iso8583::{FieldValue, Message, Mti, Spec};
+use alloy::primitives::Address;
+use iso8583::{Currencies, FieldValue, MccTable, Message, Mti, Spec};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use switch::authcode::OsRngAuthCodes;
 use switch::clock::MockClock;
 use switch::{Context, Server};
 use terminal_sim::builder::{auth_request, rrn, Sale};
@@ -23,16 +23,42 @@ fn spec() -> Spec {
     .unwrap()
 }
 
+const SALT: &[u8] = b"0123456789abcdef0123456789abcdef";
+const ACCOUNT: Address = Address::repeat_byte(0x66);
+
 /// Starts a switch on a free port and returns where to reach it. The task dies
 /// with the test, so there is nothing to tear down.
+///
+/// No chain client is attached, so an approval reserves and then finds nothing
+/// to submit to. That is deliberate: this file is about the wire protocol, and
+/// the chain half has its own tests.
 async fn start_switch() -> SocketAddr {
-    let ctx = Arc::new(Context {
-        spec: spec(),
-        clock: Arc::new(MockClock::at(1786451696)),
-        auth_codes: Arc::new(OsRngAuthCodes),
-        acquirer_id: "12345678901".into(),
-    });
-    let server = Server::bind("127.0.0.1:0".parse().unwrap(), ctx)
+    let ctx = Context::new(
+        spec(),
+        Currencies::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/currencies.toml"
+        ))
+        .unwrap(),
+        MccTable::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/mcc.toml"
+        ))
+        .unwrap(),
+        "12345678901",
+    )
+    .with_clock(Arc::new(MockClock::at(1786451696)))
+    .with_salt(SALT);
+
+    // Every test card, so a scenario can pick any of them.
+    let mut ctx = ctx;
+    for pan in switch::token::TEST_PANS {
+        ctx = ctx.enrol(pan, ACCOUNT).unwrap();
+    }
+    ctx.cache.put(ACCOUNT, 1_000_000_000_000, 100);
+    ctx.set_head(100);
+
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), Arc::new(ctx))
         .await
         .unwrap();
     let addr = server.local_addr().unwrap();
@@ -126,10 +152,15 @@ async fn a_duplicate_stan_in_flight_is_answered_once() {
     let first = term.recv_within(Duration::from_secs(5)).await.unwrap();
     assert_eq!(first.text(11), Some(stan));
 
-    // Whether the second is suppressed depends on timing, so the assertion is
-    // the safe direction: never more than two, never a different STAN.
+    // If the second one is processed at all it must not approve again: the same
+    // authorization reserving twice would double count the money.
     if let Ok(second) = term.recv_within(Duration::from_millis(300)).await {
         assert_eq!(second.text(11), Some(stan));
+        assert_ne!(
+            (first.text(39), second.text(39)),
+            (Some("00"), Some("00")),
+            "the same authorization was approved twice"
+        );
     }
 }
 

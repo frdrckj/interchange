@@ -16,11 +16,12 @@ confirmations = 1
 [cache]
 # How stale the balance cache may be before we stop authorizing against it.
 # Past max_staleness_blocks we decline with 91. Inside that window the risk
-# scales with ticket size, so the usable balance is haircut linearly from 0 at
-# a fresh cache up to staleness_haircut_max at the limit. A flat cutoff would
-# decline small safe transactions and approve large risky ones identically.
+# scales with ticket size, so the usable balance is discounted linearly from 0
+# at a fresh cache up to staleness_haircut_max_bps at the limit. A flat cutoff
+# would decline small safe transactions and approve large risky ones alike.
+# Basis points, not a float: this feeds a money decision.
 max_staleness_blocks = 50
-staleness_haircut_max = 0.25
+staleness_haircut_max_bps = 2500
 
 [limits]
 daily_amount_minor = 500000

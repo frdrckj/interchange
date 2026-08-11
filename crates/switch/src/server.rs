@@ -1,20 +1,40 @@
 use crate::frame;
 use crate::handler::{dispatch, Context};
+use crate::settle::settle;
 use futures::{SinkExt, StreamExt};
 use iso8583::Message;
-use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_util::codec::Framed;
 use tracing::{debug, error, info, warn};
+
+/// How many messages one acquirer link may have in flight at once.
+///
+/// Every frame gets its own task so a slow authorization does not hold up the
+/// echo behind it, but a peer that pipelines without reading would otherwise
+/// spawn tasks until the process dies. The permit is taken before the task is
+/// spawned, so hitting the limit stalls the read loop rather than growing the
+/// queue: the backpressure lands on the socket, where the peer can see it.
+pub const MAX_IN_FLIGHT_PER_LINK: usize = 64;
+
+/// Responses queued for writing before a handler waits.
+const WRITE_QUEUE: usize = 64;
 
 /// One acquirer link.
 ///
 /// Reads run concurrently with writes and each message is handled on its own
 /// task, so a slow authorization does not hold up the echo behind it. Responses
 /// funnel through a single writer, which is what keeps the framing coherent.
+///
+/// There is no deduplication by STAN here. A STAN is a rolling counter that
+/// wraps, so it is a correlation key rather than an identity, and the response
+/// carries it back in DE 11 for exactly that purpose. Replay protection belongs
+/// where the money is: HoldBook refuses a second reservation for an
+/// authorization it has already answered, and the vault refuses a second lock on
+/// the same authId.
 pub struct Server {
     listener: TcpListener,
     ctx: Arc<Context>,
@@ -43,8 +63,16 @@ impl Server {
                         }
                     });
                 }
+                // One bad connection, or briefly running out of descriptors, is
+                // not a reason to stop answering card traffic. Returning here
+                // would take the switch down without anyone noticing, which is
+                // worse than the errors themselves.
+                Err(e) if transient_accept_error(&e) => {
+                    warn!(error = %e, "accept failed, continuing");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
                 Err(e) => {
-                    error!(error = %e, "accept failed");
+                    error!(error = %e, "listener is unusable, stopping");
                     return;
                 }
             }
@@ -52,26 +80,18 @@ impl Server {
     }
 }
 
-/// STANs currently being worked on, so a repeat while the first is still in
-/// flight is answered rather than processed twice.
-#[derive(Debug, Default)]
-struct InFlight(Mutex<HashSet<String>>);
-
-impl InFlight {
-    fn claim(&self, stan: &str) -> bool {
-        match self.0.lock() {
-            Ok(mut set) => set.insert(stan.to_string()),
-            // A poisoned lock means a handler panicked. Refusing new work on this
-            // connection is safer than guessing at the state.
-            Err(_) => false,
-        }
-    }
-
-    fn release(&self, stan: &str) {
-        if let Ok(mut set) = self.0.lock() {
-            set.remove(stan);
-        }
-    }
+fn transient_accept_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            // Where "too many open files" lands on most platforms. Recoverable
+            // as soon as something closes.
+            | ErrorKind::Other
+    )
 }
 
 pub async fn serve_connection(sock: TcpStream, ctx: Arc<Context>) -> std::io::Result<()> {
@@ -79,7 +99,7 @@ pub async fn serve_connection(sock: TcpStream, ctx: Arc<Context>) -> std::io::Re
     let framed = Framed::new(sock, frame::codec());
     let (mut sink, mut stream) = framed.split();
 
-    let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(64);
+    let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(WRITE_QUEUE);
     let writer = tokio::spawn(async move {
         while let Some(bytes) = rx.recv().await {
             if let Err(e) = sink.send(bytes).await {
@@ -89,61 +109,70 @@ pub async fn serve_connection(sock: TcpStream, ctx: Arc<Context>) -> std::io::Re
         }
     });
 
-    let in_flight = Arc::new(InFlight::default());
+    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT_PER_LINK));
 
     while let Some(next) = stream.next().await {
         let raw = match next {
             Ok(b) => b,
             Err(e) => {
                 // A framing error means the link is desynchronised. There is no
-                // safe way to resume mid-stream, so the link goes.
+                // safe way to resume mid stream, so the link goes.
                 warn!(error = %e, "framing error, closing link");
                 break;
             }
         };
 
+        // Taken before spawning, so the read loop stalls at the limit instead of
+        // queueing work without bound.
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            break;
+        };
+
         let ctx = Arc::clone(&ctx);
         let tx = tx.clone();
-        let in_flight = Arc::clone(&in_flight);
 
         tokio::spawn(async move {
+            let _permit = permit;
+
             let request = match Message::decode(&raw, &ctx.spec) {
                 Ok(m) => m,
                 Err(e) => {
-                    // Nothing to reply to: without a valid MTI and STAN we cannot
-                    // build a response the acquirer could match.
+                    // Without a valid MTI and STAN there is nothing the acquirer
+                    // could match a reply against, so there is no reply to send.
                     warn!(error = %e, bytes = raw.len(), "undecodable message dropped");
                     return;
                 }
             };
 
-            let stan = request.text(11).unwrap_or_default().to_string();
-            if !stan.is_empty() && !in_flight.claim(&stan) {
-                warn!(stan, "duplicate STAN already in flight, dropped");
-                return;
-            }
-
-            let outcome = dispatch(&ctx, &request);
-
-            if !stan.is_empty() {
-                in_flight.release(&stan);
-            }
-
-            let response = match outcome {
-                Ok(Some(r)) => r,
-                Ok(None) => return,
+            let outcome = match dispatch(&ctx, &request) {
+                Ok(o) => o,
                 Err(e) => {
                     error!(error = %e, %request, "handler failed");
                     return;
                 }
             };
 
-            match response.encode(&ctx.spec) {
-                Ok(bytes) => {
-                    debug!(%response, "replying");
-                    let _ = tx.send(bytes).await;
+            // Response first. Spec section 5.2 is explicit that the 0110 is on
+            // the wire before anything touches the chain, and the shape of
+            // Outcome is what makes that true rather than remembered: dispatch
+            // hands back work to do after this point and has no way to submit
+            // anything itself.
+            if let Some(response) = outcome.response {
+                match response.encode(&ctx.spec) {
+                    Ok(bytes) => {
+                        debug!(%response, "replying");
+                        if tx.send(bytes).await.is_err() {
+                            // The link is gone. The chain work still has to run:
+                            // the acquirer may already hold the approval.
+                            warn!("response could not be queued, link closed");
+                        }
+                    }
+                    Err(e) => error!(error = %e, "could not encode response"),
                 }
-                Err(e) => error!(error = %e, "could not encode response"),
+            }
+
+            for job in outcome.after {
+                settle(&ctx, job).await;
             }
         });
     }

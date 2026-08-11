@@ -4,14 +4,20 @@
 //! response is decided and written to the socket before anything touches the
 //! chain. See docs/02-latency-budget.md for why.
 
+pub mod auth;
 pub mod authcode;
+pub mod cache;
 pub mod clock;
 pub mod config;
+pub mod exposure;
 pub mod frame;
 pub mod handler;
+pub mod holds;
+pub mod policy;
 pub mod server;
+pub mod settle;
 pub mod token;
 
 pub use config::Config;
-pub use handler::{Context, ResponseCode};
+pub use handler::{AfterResponse, Context, Outcome, ResponseCode};
 pub use server::Server;

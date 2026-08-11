@@ -15,6 +15,9 @@ struct Hold {
     uint256 capturedTotal;
     uint64 expiry;
     uint16 mcc;
+    /// Taken at lock time rather than read live, so a later governance change
+    /// cannot re-price an authorization the cardholder already approved.
+    uint16 toleranceBps;
     HoldStatus status;
 }
 

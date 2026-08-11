@@ -63,20 +63,27 @@ contract DelegateDrainTest is BaseTest {
         vault.capture(authId, 121 * ONE_DOLLAR);
     }
 
-    function test_delegateCannotSalamiSliceAroundTheCeiling() public {
-        // Many small captures must hit the same ceiling as one large one.
+    function test_delegateCannotSalamiSlicePastTheAuthorizedAmount() public {
+        // Many small captures must stop where one large one would. The hold
+        // closes the moment the authorized amount has settled, so the unused
+        // tolerance is not a reserve the delegate can come back for.
         bytes32 authId = keccak256("slices");
         _lock(authId, alice, 100 * ONE_DOLLAR, MCC_RESTAURANT);
 
-        for (uint256 i = 0; i < 12; i++) {
+        for (uint256 i = 0; i < 10; i++) {
             vm.prank(delegate);
             vault.capture(authId, 10 * ONE_DOLLAR);
         }
-        assertEq(vault.holds(authId).capturedTotal, 120 * ONE_DOLLAR);
+        assertEq(vault.holds(authId).capturedTotal, 100 * ONE_DOLLAR);
         assertEq(uint8(vault.holds(authId).status), uint8(HoldStatus.Captured));
 
+        // The 20 percent headroom is gone with the hold, not left lying around.
         vm.prank(delegate);
-        vm.expectRevert();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                SettlementVault.HoldNotActive.selector, authId, HoldStatus.Captured
+            )
+        );
         vault.capture(authId, 1);
     }
 

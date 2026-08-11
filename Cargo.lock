@@ -4927,6 +4927,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "switch"
 version = "0.1.0"
 dependencies = [
+ "alloy",
  "anyhow",
  "async-trait",
  "bytes",
@@ -4942,6 +4943,7 @@ dependencies = [
  "rand_chacha 0.9.0",
  "serde",
  "tempfile",
+ "terminal-sim",
  "thiserror",
  "tiny-keccak",
  "tokio",
@@ -5039,6 +5041,7 @@ dependencies = [
 name = "terminal-sim"
 version = "0.1.0"
 dependencies = [
+ "alloy",
  "anyhow",
  "bytes",
  "chrono",

@@ -51,11 +51,33 @@ impl Terminal {
         Ok(Message::decode(&raw, &self.spec)?)
     }
 
-    /// Send and wait. Fine for scripted scenarios; the flood scenario drives the
-    /// two halves separately so it can keep several messages in flight.
+    /// Send and wait for the next message back.
+    ///
+    /// Only correct with one message in flight. The switch handles messages
+    /// concurrently and answers in whatever order they finish, so with several
+    /// outstanding this would hand back somebody else's reply. Use
+    /// `exchange_matching` when pipelining.
     pub async fn exchange(&mut self, m: &Message) -> Result<Message> {
         self.send(m).await?;
         self.recv().await
+    }
+
+    /// Send, then read until the reply carrying this STAN turns up.
+    ///
+    /// DE 11 is the correlation key and the switch echoes it, which is what
+    /// makes out of order responses safe to pipeline.
+    pub async fn exchange_matching(&mut self, m: &Message) -> Result<Message> {
+        let stan = m
+            .text(11)
+            .ok_or_else(|| anyhow!("cannot correlate a message with no STAN"))?
+            .to_string();
+        self.send(m).await?;
+        loop {
+            let r = self.recv().await?;
+            if r.text(11) == Some(stan.as_str()) {
+                return Ok(r);
+            }
+        }
     }
 
     /// Bounded wait, so a scenario that expects no reply fails fast rather than

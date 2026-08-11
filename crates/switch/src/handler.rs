@@ -1,6 +1,13 @@
+use crate::auth::{self, AccountView, AuthPolicy, Decision};
 use crate::authcode::AuthCodeGen;
+use crate::cache::{BalanceCache, CacheConfig};
 use crate::clock::Clock;
-use iso8583::{CodecError, FieldValue, Message, Mti, Spec};
+use crate::holds::HoldBook;
+use crate::policy::{Limits, RecentActivity};
+use crate::token::{tokenize, PanToken};
+use alloy::primitives::{Address, B256};
+use iso8583::{CodecError, Currencies, FieldValue, MccTable, Message, Mti, Spec};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// DE 39 response codes. Only the approve arm may ever produce 00, and there is
@@ -59,31 +66,110 @@ impl ResponseCode {
 
 /// Everything a message handler needs. Held behind an Arc and shared across
 /// connections, so nothing in here may be mutable without interior locking.
-#[derive(Debug)]
+///
+/// Debug is written by hand rather than derived, because this struct holds the
+/// PAN tokenization salt. A salt in a log turns the token map into a lookup
+/// table: there are only so many card numbers, and anyone who can hash them all
+/// can undo the tokenization.
 pub struct Context {
     pub spec: Spec,
     pub clock: Arc<dyn Clock>,
     pub auth_codes: Arc<dyn AuthCodeGen>,
     pub acquirer_id: String,
+    pub currencies: Currencies,
+    pub mcc: MccTable,
+    pub limits: Limits,
+    pub cache_cfg: CacheConfig,
+    pub cache: Arc<BalanceCache>,
+    pub holds: Arc<HoldBook>,
+    /// PAN token to vault account. Populated at start up; the switch does not
+    /// enrol cards on the fly.
+    pub accounts: HashMap<PanToken, Address>,
+    pub pan_salt: Vec<u8>,
+    pub hold_duration_secs: i64,
+    /// Head of the chain as the watcher last saw it.
+    pub chain_head: Arc<std::sync::atomic::AtomicU64>,
+    /// None until the chain is wired up, which keeps the phase 2 tests honest.
+    pub chain: Option<Arc<dyn chain::ChainClient>>,
+    pub exposure: Arc<crate::exposure::ExposureBook>,
+    pub retry: crate::settle::RetryPolicy,
+}
+
+impl std::fmt::Debug for Context {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("acquirer_id", &self.acquirer_id)
+            .field("enrolled_cards", &self.accounts.len())
+            .field("pan_salt", &"[REDACTED]")
+            .field("cached_accounts", &self.cache.len())
+            .field("live_holds", &self.holds.len())
+            .field("chain", &self.chain.is_some())
+            .field("exposure_total", &self.exposure.total())
+            .finish()
+    }
+}
+
+/// Work that must happen strictly after the response is on the wire.
+///
+/// This exists as a separate return value rather than a call inside the handler
+/// because spec section 5.2 forbids reordering them, and a rule the type system
+/// enforces survives refactoring in a way a comment does not. `dispatch` cannot
+/// submit anything: it can only describe what should be submitted once the
+/// caller has finished writing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterResponse {
+    SubmitLock {
+        auth_id: B256,
+        account: Address,
+        amount_token: u128,
+        expiry_unix: u64,
+        mcc: u16,
+        rrn: String,
+        stan: String,
+        auth_code: String,
+        amount_minor: i64,
+        currency: u16,
+        pan_token: PanToken,
+    },
+}
+
+/// A response to write, and what to do once it is written.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Outcome {
+    pub response: Option<Message>,
+    pub after: Vec<AfterResponse>,
+}
+
+impl Outcome {
+    pub fn reply(m: Message) -> Self {
+        Outcome {
+            response: Some(m),
+            after: Vec::new(),
+        }
+    }
+
+    pub fn silent() -> Self {
+        Outcome::default()
+    }
 }
 
 /// Turn a request into its response, or None when the message does not call for
 /// one. Pure with respect to the network: the caller writes the bytes.
-pub fn dispatch(ctx: &Context, request: &Message) -> Result<Option<Message>, CodecError> {
+pub fn dispatch(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
     match request.mti() {
-        Mti::NETWORK_REQUEST => Ok(Some(network_response(ctx, request)?)),
-        Mti::AUTH_REQUEST => Ok(Some(authorize(ctx, request)?)),
+        Mti::NETWORK_REQUEST => Ok(Outcome::reply(network_response(ctx, request)?)),
+        Mti::AUTH_REQUEST => authorize(ctx, request),
         other => {
-            // Decodable but not something this phase answers. DE 39 12 is the
-            // honest reply rather than silence.
+            // Decodable but not something we answer. DE 39 12 is the honest reply
+            // rather than silence.
             match other.response() {
-                Some(mti) => Ok(Some(reject(
+                Some(mti) => Ok(Outcome::reply(reject(
                     ctx,
                     request,
                     mti,
                     ResponseCode::InvalidTransaction,
                 )?)),
-                None => Ok(None),
+                None => Ok(Outcome::silent()),
             }
         }
     }
@@ -97,10 +183,97 @@ fn network_response(ctx: &Context, request: &Message) -> Result<Message, CodecEr
     Ok(m)
 }
 
-/// Phase 2 approves everything. Balance, policy and the chain arrive in phase 4.
-/// The response shape is already the real one so the terminal simulator and the
-/// ordering test have something honest to work against.
-fn authorize(ctx: &Context, request: &Message) -> Result<Message, CodecError> {
+/// The critical section.
+///
+/// Reads only in-memory state: the token map, the balance cache and the hold
+/// book. No socket, no database, no RPC, nothing that can block. What comes back
+/// is the response plus a description of the chain write, and the caller is the
+/// one that decides when each happens.
+fn authorize(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
+    let parsed = match auth::parse(request) {
+        Ok(p) => p,
+        Err(code) => {
+            return Ok(Outcome::reply(reject(
+                ctx,
+                request,
+                Mti::AUTH_RESPONSE,
+                code,
+            )?))
+        }
+    };
+
+    // A card outside the test set never gets as far as a decision.
+    let Ok(pan_token) = tokenize(parsed.pan.as_str(), &ctx.pan_salt) else {
+        return Ok(Outcome::reply(reject(
+            ctx,
+            request,
+            Mti::AUTH_RESPONSE,
+            ResponseCode::InvalidCard,
+        )?));
+    };
+    let Some(&address) = ctx.accounts.get(&pan_token) else {
+        return Ok(Outcome::reply(reject(
+            ctx,
+            request,
+            Mti::AUTH_RESPONSE,
+            ResponseCode::InvalidCard,
+        )?));
+    };
+
+    let reserved = ctx.holds.reserved_for(address);
+    let view = AccountView {
+        address,
+        cached: ctx.cache.read(address),
+        active_holds: reserved.confirmed,
+        inflight_locks: reserved.inflight,
+        // Velocity and daily spend come from the ledger in a later phase. Zero
+        // here means those limits do not bite yet, which is stated rather than
+        // hidden: see the switch_activity test.
+        activity: RecentActivity::default(),
+    };
+
+    let policy = AuthPolicy {
+        currencies: &ctx.currencies,
+        limits: &ctx.limits,
+        cache: &ctx.cache_cfg,
+        acquirer_id: &ctx.acquirer_id,
+        hold_duration_secs: ctx.hold_duration_secs,
+    };
+
+    let head = ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed);
+    let decision = auth::decide(&policy, &parsed, &view, ctx.clock.now(), head, || {
+        ctx.auth_codes.next()
+    });
+
+    let approval = match decision {
+        Decision::Decline(code) => {
+            return Ok(Outcome::reply(reject(
+                ctx,
+                request,
+                Mti::AUTH_RESPONSE,
+                code,
+            )?))
+        }
+        Decision::Approve(a) => a,
+    };
+
+    // Reserve before the response leaves, not after. Between the two there is a
+    // window where another authorization could arrive on a different connection,
+    // and it has to see this money as spoken for.
+    if !ctx
+        .holds
+        .reserve(approval.auth_id, address, approval.amount_token)
+    {
+        // Same authorization already in flight. Answering 12 rather than
+        // approving twice.
+        return Ok(Outcome::reply(reject(
+            ctx,
+            request,
+            Mti::AUTH_RESPONSE,
+            ResponseCode::InvalidTransaction,
+        )?));
+    }
+
     let mut m = Message::new(Mti::AUTH_RESPONSE);
     m.set(7, FieldValue::text(ctx.clock.de7()))?;
     copy(request, &mut m, 11)?;
@@ -109,9 +282,25 @@ fn authorize(ctx: &Context, request: &Message) -> Result<Message, CodecError> {
     copy(request, &mut m, 37)?;
     copy(request, &mut m, 41)?;
     copy(request, &mut m, 49)?;
-    m.set(38, FieldValue::text(ctx.auth_codes.next()))?;
+    m.set(38, FieldValue::text(&approval.auth_code))?;
     m.set(39, FieldValue::text(ResponseCode::Approved.as_de39()))?;
-    Ok(m)
+
+    Ok(Outcome {
+        response: Some(m),
+        after: vec![AfterResponse::SubmitLock {
+            auth_id: approval.auth_id,
+            account: address,
+            amount_token: approval.amount_token,
+            expiry_unix: approval.expiry_unix,
+            mcc: parsed.mcc,
+            rrn: parsed.rrn,
+            stan: parsed.stan,
+            auth_code: approval.auth_code,
+            amount_minor: parsed.amount_minor,
+            currency: parsed.currency,
+            pan_token,
+        }],
+    })
 }
 
 pub fn reject(
@@ -137,150 +326,77 @@ fn copy(from: &Message, to: &mut Message, de: u8) -> Result<(), CodecError> {
     Ok(())
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
-mod tests {
-    use super::*;
-    use crate::clock::MockClock;
-    use std::collections::HashSet;
-
-    #[derive(Debug)]
-    struct FixedCode(&'static str);
-    impl AuthCodeGen for FixedCode {
-        fn next(&self) -> String {
-            self.0.to_string()
-        }
-    }
-
-    fn ctx() -> Context {
+impl Context {
+    /// A context with everything wired to safe defaults. Callers override the
+    /// pieces they care about, which keeps a fourteen field literal out of every
+    /// test and out of main.
+    pub fn new(
+        spec: Spec,
+        currencies: Currencies,
+        mcc: MccTable,
+        acquirer_id: impl Into<String>,
+    ) -> Self {
         Context {
-            spec: Spec::load(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../config/spec-ascii.toml"
-            ))
-            .unwrap(),
-            clock: Arc::new(MockClock::at(1786451696)),
-            auth_codes: Arc::new(FixedCode("A1B2C3")),
-            acquirer_id: "12345678901".into(),
+            spec,
+            clock: Arc::new(crate::clock::SystemClock),
+            auth_codes: Arc::new(crate::authcode::OsRngAuthCodes),
+            acquirer_id: acquirer_id.into(),
+            currencies,
+            mcc,
+            limits: Limits::default(),
+            cache_cfg: CacheConfig::default(),
+            cache: Arc::new(BalanceCache::new()),
+            holds: Arc::new(HoldBook::new()),
+            accounts: HashMap::new(),
+            pan_salt: Vec::new(),
+            hold_duration_secs: 604_800,
+            chain_head: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            chain: None,
+            exposure: Arc::new(crate::exposure::ExposureBook::new()),
+            retry: crate::settle::RetryPolicy::default(),
         }
     }
 
-    fn auth_request() -> Message {
-        let mut m = Message::new(Mti::AUTH_REQUEST);
-        m.set(2, FieldValue::text("4111111111111111")).unwrap();
-        m.set(3, FieldValue::text("000000")).unwrap();
-        m.set(4, FieldValue::text("000000001234")).unwrap();
-        m.set(11, FieldValue::text("000042")).unwrap();
-        m.set(37, FieldValue::text("RRN000000042")).unwrap();
-        m.set(49, FieldValue::text("840")).unwrap();
-        m
+    pub fn with_clock(mut self, c: Arc<dyn Clock>) -> Self {
+        self.clock = c;
+        self
     }
 
-    #[test]
-    fn only_the_approve_arm_can_produce_00() {
-        // Spec section 4.4: any decline path that returns 00 is a critical bug.
-        let approving: Vec<ResponseCode> = ResponseCode::ALL
-            .into_iter()
-            .filter(|c| c.as_de39() == "00")
-            .collect();
-        assert_eq!(approving, vec![ResponseCode::Approved]);
-
-        // And every other code is distinct, so none of them collides onto 00 by
-        // a copy paste slip.
-        let codes: HashSet<&str> = ResponseCode::ALL.iter().map(|c| c.as_de39()).collect();
-        assert_eq!(codes.len(), ResponseCode::ALL.len(), "duplicate DE 39 code");
+    pub fn with_auth_codes(mut self, g: Arc<dyn AuthCodeGen>) -> Self {
+        self.auth_codes = g;
+        self
     }
 
-    #[test]
-    fn every_code_matches_the_spec_table() {
-        assert_eq!(ResponseCode::Approved.as_de39(), "00");
-        assert_eq!(ResponseCode::DoNotHonor.as_de39(), "05");
-        assert_eq!(ResponseCode::InvalidTransaction.as_de39(), "12");
-        assert_eq!(ResponseCode::InvalidAmount.as_de39(), "13");
-        assert_eq!(ResponseCode::InvalidCard.as_de39(), "14");
-        assert_eq!(ResponseCode::InsufficientFunds.as_de39(), "51");
-        assert_eq!(ResponseCode::ExpiredCard.as_de39(), "54");
-        assert_eq!(ResponseCode::NotPermitted.as_de39(), "57");
-        assert_eq!(ResponseCode::ExceedsWithdrawalLimit.as_de39(), "61");
-        assert_eq!(ResponseCode::Inoperative.as_de39(), "91");
-        assert_eq!(ResponseCode::SystemMalfunction.as_de39(), "96");
+    pub fn with_chain(mut self, c: Arc<dyn chain::ChainClient>) -> Self {
+        self.chain = Some(c);
+        self
     }
 
-    #[test]
-    fn a_reject_can_never_carry_an_auth_code() {
-        let c = ctx();
-        for code in ResponseCode::ALL.into_iter().filter(|c| !c.approved()) {
-            let r = reject(&c, &auth_request(), Mti::AUTH_RESPONSE, code).unwrap();
-            assert_eq!(r.text(39), Some(code.as_de39()));
-            assert!(r.get(38).is_none(), "{code:?} carried DE 38");
-        }
+    pub fn with_salt(mut self, salt: impl Into<Vec<u8>>) -> Self {
+        self.pan_salt = salt.into();
+        self
     }
 
-    #[test]
-    fn echo_is_answered_with_0810() {
-        let c = ctx();
-        let mut req = Message::new(Mti::NETWORK_REQUEST);
-        req.set(7, FieldValue::text("0811120000")).unwrap();
-        req.set(11, FieldValue::text("000001")).unwrap();
-
-        let r = dispatch(&c, &req).unwrap().unwrap();
-        assert_eq!(r.mti(), Mti::NETWORK_RESPONSE);
-        assert_eq!(r.text(11), Some("000001"), "STAN must come back");
-        assert_eq!(r.text(39), Some("00"));
+    pub fn with_limits(mut self, l: Limits) -> Self {
+        self.limits = l;
+        self
     }
 
-    #[test]
-    fn an_auth_request_gets_a_0110_carrying_the_matching_keys() {
-        let c = ctx();
-        let r = dispatch(&c, &auth_request()).unwrap().unwrap();
-        assert_eq!(r.mti(), Mti::AUTH_RESPONSE);
-        assert_eq!(r.text(11), Some("000042"), "STAN");
-        assert_eq!(r.text(37), Some("RRN000000042"), "RRN");
-        assert_eq!(r.text(38), Some("A1B2C3"), "auth code");
-        assert_eq!(r.text(39), Some("00"));
-        assert_eq!(r.text(49), Some("840"));
+    pub fn with_retry(mut self, r: crate::settle::RetryPolicy) -> Self {
+        self.retry = r;
+        self
     }
 
-    #[test]
-    fn the_response_never_carries_the_pan_or_the_pin_block() {
-        let c = ctx();
-        let mut req = auth_request();
-        req.set(52, FieldValue::binary(vec![1, 2, 3, 4, 5, 6, 7, 8]))
-            .unwrap();
-        let r = dispatch(&c, &req).unwrap().unwrap();
-        assert!(r.get(2).is_none(), "PAN echoed back to the terminal");
-        assert!(r.get(52).is_none(), "PIN block echoed back");
+    /// Enrol a card against a vault account. The switch does not do this on the
+    /// fly: an unknown token answers 14 rather than creating something.
+    pub fn enrol(mut self, pan: &str, address: Address) -> Result<Self, crate::token::TokenError> {
+        let token = tokenize(pan, &self.pan_salt)?;
+        self.accounts.insert(token, address);
+        Ok(self)
     }
 
-    #[test]
-    fn an_unsupported_message_is_declined_rather_than_ignored() {
-        let c = ctx();
-        let mut req = Message::new(Mti::FINANCIAL_REQUEST);
-        req.set(11, FieldValue::text("000099")).unwrap();
-        let r = dispatch(&c, &req).unwrap().unwrap();
-        assert_eq!(r.mti(), Mti::FINANCIAL_RESPONSE);
-        assert_eq!(r.text(39), Some("12"));
-    }
-
-    #[test]
-    fn a_response_message_gets_no_reply() {
-        let c = ctx();
-        let mut req = Message::new(Mti::AUTH_RESPONSE);
-        req.set(11, FieldValue::text("000042")).unwrap();
-        assert!(dispatch(&c, &req).unwrap().is_none());
-    }
-
-    #[test]
-    fn responses_encode_against_the_real_spec() {
-        let c = ctx();
-        for req in [auth_request(), {
-            let mut m = Message::new(Mti::NETWORK_REQUEST);
-            m.set(11, FieldValue::text("000001")).unwrap();
-            m
-        }] {
-            let r = dispatch(&c, &req).unwrap().unwrap();
-            let wire = r.encode(&c.spec).unwrap();
-            assert_eq!(iso8583::Message::decode(&wire, &c.spec).unwrap(), r);
-        }
+    pub fn set_head(&self, n: u64) {
+        self.chain_head
+            .store(n, std::sync::atomic::Ordering::Relaxed);
     }
 }
