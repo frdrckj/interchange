@@ -33,6 +33,11 @@ fuzz/artifacts/
 fuzz/coverage/
 
 # Foundry. lib/ is submodules, so it stays tracked.
+# forge writes its cache next to whichever root it resolved, which is not always
+# contracts/, so both spellings are ignored.
+out/
+cache/
+broadcast/
 contracts/out/
 contracts/cache/
 contracts/broadcast/

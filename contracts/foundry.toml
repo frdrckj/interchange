@@ -17,9 +17,12 @@ runs = 256
 [invariant]
 runs = 256
 depth = 50
-# The handler bounds its own inputs, so a revert means the handler is wrong and
-# we want to see it rather than silently skip the run.
-fail_on_revert = true
+# The handler bounds its inputs so most calls land, but making every single one
+# valid would mean restating the vault's preconditions inside the handler, and a
+# handler that mirrors the contract cannot catch a bug in the contract. So
+# reverts are allowed to be skipped, and afterInvariant() asserts every action
+# actually ran often enough that the suite is not passing vacuously.
+fail_on_revert = false
 call_override = false
 
 [fmt]
