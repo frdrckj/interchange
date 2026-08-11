@@ -7,7 +7,7 @@ set -uo pipefail
 
 # Same list as .gitignore. POSIX ERE, matched against repo-relative paths.
 # .env.example is filtered out separately since ERE has no lookahead.
-INTERNAL_RE='^(INTERCHANGE_SPEC|CLAUDE|AGENTS|GEMINI|SCRATCH|NOTES)\.md$'
+INTERNAL_RE='^(INTERCHANGE_SPEC[A-Z0-9_]*|CLAUDE|AGENTS|GEMINI|SCRATCH|NOTES)\.md$'
 INTERNAL_RE+='|^\.(claude|cursor|internal)/|^\.aider'
 INTERNAL_RE+='|^docs/plans/|^plans?/|^internal/'
 INTERNAL_RE+='|\.internal\.md$'

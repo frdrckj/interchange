@@ -28,7 +28,10 @@ fmt:
     cd contracts && forge fmt
 
 # The codec is the untrusted input boundary. Default is the 1 hour the spec asks for.
+# fuzz/seeds is checked in, fuzz/corpus is whatever libFuzzer discovers on top.
 fuzz secs="3600":
+    mkdir -p fuzz/corpus/decode
+    cp -n fuzz/seeds/* fuzz/corpus/decode/ 2>/dev/null || true
     cargo +nightly fuzz run decode -- -max_total_time={{secs}} -rss_limit_mb=2048
 
 scenario name:

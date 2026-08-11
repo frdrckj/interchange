@@ -9,7 +9,7 @@ cd "$(git rev-parse --show-toplevel)" || exit 1
 staged=$(git diff --cached --name-only --diff-filter=ACMR)
 [ -z "$staged" ] && exit 0
 
-INTERNAL_RE='^(INTERCHANGE_SPEC|CLAUDE|AGENTS|GEMINI|SCRATCH|NOTES)\.md$'
+INTERNAL_RE='^(INTERCHANGE_SPEC[A-Z0-9_]*|CLAUDE|AGENTS|GEMINI|SCRATCH|NOTES)\.md$'
 INTERNAL_RE+='|^\.(claude|cursor|internal)/|^\.aider'
 INTERNAL_RE+='|^docs/plans/|^plans?/|^internal/'
 INTERNAL_RE+='|\.internal\.md$'

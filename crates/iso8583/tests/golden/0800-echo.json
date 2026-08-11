@@ -1,0 +1,11 @@
+{
+  "name": "0800-echo",
+  "note": "network management echo, the smallest real message",
+  "mti": "0800",
+  "bitmap": "0220000000000000",
+  "fields": {
+    "7": "0811120000",
+    "11": "000001"
+  },
+  "wire": "080002200000000000000811120000000001"
+}

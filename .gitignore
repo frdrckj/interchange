@@ -1,6 +1,6 @@
 # Internal. Never goes to GitHub.
 # scripts/check-internal.sh has the same list and enforces it in CI.
-INTERCHANGE_SPEC.md
+INTERCHANGE_SPEC*.md
 CLAUDE.md
 AGENTS.md
 GEMINI.md
@@ -47,3 +47,6 @@ contracts/broadcast/
 *.log
 
 .DS_Store
+
+# libFuzzer writes its discoveries here. Seeds live in fuzz/seeds and are copied in.
+fuzz/corpus/
