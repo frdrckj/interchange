@@ -50,7 +50,13 @@ pub async fn submit_lock(
         mcc,
         rrn,
         ..
-    } = job;
+    } = job
+    else {
+        return SettleOutcome::Exposed {
+            reason: "not a lock job".into(),
+            attempts: 0,
+        };
+    };
 
     let mut backoff = retry.initial_backoff;
 
@@ -91,15 +97,85 @@ pub async fn submit_lock(
     }
 }
 
-/// Run the chain half of an approval and record what happened.
+/// Run the chain half of an approval or a presentment, and record what happened.
 pub async fn settle(ctx: &Context, job: AfterResponse) {
+    match job {
+        AfterResponse::SubmitLock { .. } => settle_lock(ctx, job).await,
+        AfterResponse::SubmitCapture { .. } => settle_capture(ctx, job).await,
+    }
+}
+
+/// Settle a presentment.
+///
+/// A capture that fails is a different animal from a lock that fails. The money
+/// is already reserved onchain and the merchant has not been paid, so nothing is
+/// over-committed and nobody has been told a lie. It is a retry, not an exposure.
+async fn settle_capture(ctx: &Context, job: AfterResponse) {
+    let AfterResponse::SubmitCapture {
+        auth_id,
+        amount_token,
+        amount_minor,
+        rrn,
+        closes,
+        ..
+    } = &job
+    else {
+        return;
+    };
+    let (auth_id, amount_token, amount_minor, rrn, closes) =
+        (*auth_id, *amount_token, *amount_minor, rrn.clone(), *closes);
+
+    let Some(chain) = ctx.chain.as_ref() else {
+        return;
+    };
+
+    let mut backoff = ctx.retry.initial_backoff;
+    for attempt in 1..=ctx.retry.attempts {
+        match chain.capture(auth_id, amount_token).await {
+            Ok(tx) => {
+                info!(%rrn, tx = %tx, amount_minor, closes, attempt, "capture settled");
+                if closes {
+                    ctx.holds.close(auth_id);
+                }
+                return;
+            }
+            Err(e) if !e.retryable() || attempt == ctx.retry.attempts => {
+                // The switch already told the acquirer the presentment was
+                // accepted, and it will not now settle. Reconciliation sees it as
+                // a clearing record with no onchain capture, which is B05.
+                error!(
+                    %rrn,
+                    auth_id = %auth_id,
+                    amount_minor,
+                    attempt,
+                    error = %e,
+                    "CAPTURE FAILED: clearing accepted but nothing settled onchain"
+                );
+                // Undo the in memory bookkeeping so a later presentment for the
+                // same clearing is not rejected as already settled.
+                ctx.holds.record_capture(auth_id, -amount_minor);
+                return;
+            }
+            Err(e) => {
+                warn!(%rrn, attempt, error = %e, "capture failed, retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(ctx.retry.max_backoff);
+            }
+        }
+    }
+}
+
+async fn settle_lock(ctx: &Context, job: AfterResponse) {
     let AfterResponse::SubmitLock {
         auth_id,
         amount_token,
         rrn,
         stan,
         ..
-    } = &job;
+    } = &job
+    else {
+        return;
+    };
     let (auth_id, rrn, stan, amount_token) = (*auth_id, rrn.clone(), stan.clone(), *amount_token);
 
     let Some(chain) = ctx.chain.as_ref() else {

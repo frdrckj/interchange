@@ -2,7 +2,7 @@ use crate::builder::{auth_request, network_echo, rrn, Sale};
 use crate::client::Terminal;
 use anyhow::{bail, Result};
 use chrono::Utc;
-use iso8583::{Mti, Spec};
+use iso8583::Mti;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ const REPLY_WINDOW: Duration = Duration::from_secs(2);
 /// Sign on, then one purchase. The 0110 has to come back approved and carry the
 /// keys the acquirer will match the clearing record on.
 pub async fn run(target: SocketAddr) -> Result<()> {
-    let spec = Spec::load("config/spec-ascii.toml")?;
+    let spec = iso8583::Spec::load(crate::paths::config("spec-ascii.toml")?)?;
     let mut term = Terminal::connect(target, spec, "12345678901").await?;
     check(&mut term).await
 }

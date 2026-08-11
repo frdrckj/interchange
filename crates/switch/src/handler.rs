@@ -131,6 +131,15 @@ pub enum AfterResponse {
         currency: u16,
         pan_token: PanToken,
     },
+    SubmitCapture {
+        auth_id: B256,
+        amount_token: u128,
+        amount_minor: i64,
+        rrn: String,
+        stan: String,
+        /// Whether this settles the authorization in full.
+        closes: bool,
+    },
 }
 
 /// A response to write, and what to do once it is written.
@@ -159,6 +168,7 @@ pub fn dispatch(ctx: &Context, request: &Message) -> Result<Outcome, CodecError>
     match request.mti() {
         Mti::NETWORK_REQUEST => Ok(Outcome::reply(network_response(ctx, request)?)),
         Mti::AUTH_REQUEST => authorize(ctx, request),
+        Mti::PRESENTMENT => crate::clearing::present(ctx, request),
         other => {
             // Decodable but not something we answer. DE 39 12 is the honest reply
             // rather than silence.
@@ -260,10 +270,18 @@ fn authorize(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
     // Reserve before the response leaves, not after. Between the two there is a
     // window where another authorization could arrive on a different connection,
     // and it has to see this money as spoken for.
-    if !ctx
-        .holds
-        .reserve(approval.auth_id, address, approval.amount_token)
-    {
+    let reservation = crate::holds::Reservation {
+        account: address,
+        amount: approval.amount_token,
+        amount_minor: parsed.amount_minor,
+        currency: parsed.currency,
+        mcc: parsed.mcc,
+        rrn: parsed.rrn.clone(),
+        captured_minor: 0,
+        confirmed: false,
+        closed: false,
+    };
+    if !ctx.holds.reserve(approval.auth_id, reservation) {
         // Same authorization already in flight. Answering 12 rather than
         // approving twice.
         return Ok(Outcome::reply(reject(

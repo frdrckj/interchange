@@ -94,6 +94,55 @@ pub fn de13(t: DateTime<Utc>) -> String {
     format!("{:02}{:02}", t.month(), t.day())
 }
 
+/// A 0220 presenting a previously authorized transaction for clearing.
+///
+/// It carries its own STAN because it is a new message on the link. The RRN is
+/// what ties it back to the authorization, which is why that is the key
+/// everything downstream matches on.
+pub fn presentment(
+    sale: &Sale,
+    stan: &str,
+    rrn: &str,
+    amount_minor: u64,
+    at: DateTime<Utc>,
+) -> Result<Message> {
+    let mut m = Message::new(Mti::PRESENTMENT);
+    m.set(2, FieldValue::text(sale.card.pan()))?;
+    m.set(3, FieldValue::text(sale.processing_code))?;
+    m.set(4, FieldValue::text(format!("{amount_minor:012}")))?;
+    m.set(7, FieldValue::text(de7(at)))?;
+    m.set(11, FieldValue::text(stan))?;
+    m.set(18, FieldValue::text(format!("{:04}", sale.mcc)))?;
+    m.set(37, FieldValue::text(rrn))?;
+    m.set(41, FieldValue::text(sale.terminal_id))?;
+    m.set(49, FieldValue::text(format!("{:03}", sale.currency)))?;
+    Ok(m)
+}
+
+/// The batch line for a presentment, so the online message and the clearing file
+/// cannot drift apart.
+pub fn clearing_line(
+    sale: &Sale,
+    stan: &str,
+    rrn: &str,
+    amount_minor: i64,
+    acquirer_id: &str,
+    at: DateTime<Utc>,
+) -> crate::clearing_file::ClearingLine {
+    crate::clearing_file::ClearingLine {
+        rrn: rrn.to_string(),
+        stan: stan.to_string(),
+        acquirer_id: acquirer_id.to_string(),
+        mti: "0220".into(),
+        amount_minor,
+        currency: sale.currency,
+        mcc: sale.mcc,
+        local_date: de13(at),
+        local_time: de12(at),
+        terminal_id: sale.terminal_id.to_string(),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {

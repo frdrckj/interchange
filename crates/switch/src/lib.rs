@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod authcode;
 pub mod cache;
+pub mod clearing;
 pub mod clock;
 pub mod config;
 pub mod exposure;

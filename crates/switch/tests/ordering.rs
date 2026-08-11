@@ -93,8 +93,10 @@ fn an_approval_yields_a_response_and_a_separate_lock_to_submit() {
     assert_eq!(response.text(39), Some("00"));
 
     assert_eq!(out.after.len(), 1, "exactly one chain write is described");
-    let AfterResponse::SubmitLock { amount_token, .. } = &out.after[0];
-    assert_eq!(*amount_token, 12_340_000);
+    match &out.after[0] {
+        AfterResponse::SubmitLock { amount_token, .. } => assert_eq!(*amount_token, 12_340_000),
+        other => panic!("an authorization must describe a lock, got {other:?}"),
+    }
 }
 
 #[test]

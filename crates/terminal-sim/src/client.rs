@@ -3,6 +3,7 @@ use futures::{SinkExt, StreamExt};
 use iso8583::{Message, Spec};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::LazyLock;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
@@ -10,9 +11,16 @@ use tokio_util::codec::Framed;
 pub struct Terminal {
     framed: Framed<TcpStream, tokio_util::codec::LengthDelimitedCodec>,
     spec: Spec,
-    stan: AtomicU32,
     pub acquirer_id: String,
 }
+
+/// The STAN counter belongs to the acquirer, not to a connection.
+///
+/// Two terminals each starting at one would issue the same STANs, and since the
+/// RRN is built from the STAN they would issue the same RRNs too. The switch
+/// would rightly see the second as a replay of the first. Sharing the counter
+/// across the process is what a real acquirer link does.
+static ACQUIRER_STAN: LazyLock<AtomicU32> = LazyLock::new(|| AtomicU32::new(1));
 
 impl Terminal {
     pub async fn connect(addr: SocketAddr, spec: Spec, acquirer_id: &str) -> Result<Self> {
@@ -21,14 +29,13 @@ impl Terminal {
         Ok(Terminal {
             framed: Framed::new(sock, switch::frame::codec()),
             spec,
-            stan: AtomicU32::new(1),
             acquirer_id: acquirer_id.to_string(),
         })
     }
 
     /// DE 11. Six digits, wraps at 999999 the way a real acquirer counter does.
     pub fn next_stan(&self) -> String {
-        let n = self.stan.fetch_add(1, Ordering::SeqCst) % 1_000_000;
+        let n = ACQUIRER_STAN.fetch_add(1, Ordering::SeqCst) % 1_000_000;
         format!("{n:06}")
     }
 

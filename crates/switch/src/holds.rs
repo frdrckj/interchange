@@ -2,13 +2,37 @@ use alloy::primitives::{Address, B256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::RwLock;
 
-/// A reservation the switch has made but the chain has not confirmed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A reservation the switch has made, and everything clearing needs to settle it.
+///
+/// Clearing arrives days later with its own STAN, so the authId cannot be
+/// recomputed from the presentment. The RRN is the only key that spans both
+/// messages, which is why it is indexed here rather than looked up in the
+/// database: the capture decision is still a decision, and it should not need a
+/// round trip to make it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reservation {
     pub account: Address,
     /// Token minor units.
     pub amount: u128,
+    /// What the acquirer authorized, in its own currency's minor units.
+    pub amount_minor: i64,
+    pub currency: u16,
+    pub mcc: u16,
+    pub rrn: String,
+    pub captured_minor: i64,
     pub confirmed: bool,
+    pub closed: bool,
+}
+
+impl Reservation {
+    /// What the hold still reserves, in token units. Nothing once it is closed.
+    pub fn outstanding(&self) -> u128 {
+        if self.closed {
+            0
+        } else {
+            self.amount
+        }
+    }
 }
 
 /// What the switch believes it has reserved, in memory, right now.
@@ -20,6 +44,8 @@ pub struct Reservation {
 #[derive(Debug)]
 pub struct HoldBook {
     by_auth: RwLock<HashMap<B256, Reservation>>,
+    /// RRN to authorization. Clearing matches on this.
+    by_rrn: RwLock<HashMap<String, B256>>,
     /// Authorizations this process has already answered.
     ///
     /// Kept apart from the reservations on purpose. A reservation is released
@@ -34,6 +60,7 @@ impl Default for HoldBook {
     fn default() -> Self {
         HoldBook {
             by_auth: RwLock::new(HashMap::new()),
+            by_rrn: RwLock::new(HashMap::new()),
             seen: RwLock::new(SeenSet::with_capacity(DEFAULT_SEEN_CAPACITY)),
         }
     }
@@ -103,26 +130,54 @@ impl HoldBook {
 
     /// Reserve before the response goes out. Returns false if this authorization
     /// is already known, which is the in-process half of replay protection.
-    pub fn reserve(&self, auth_id: B256, account: Address, amount: u128) -> bool {
+    pub fn reserve(&self, auth_id: B256, reservation: Reservation) -> bool {
         let Ok(mut seen) = self.seen.write() else {
             return false;
         };
         if !seen.insert(auth_id) {
             return false;
         }
+        let rrn = reservation.rrn.clone();
         match self.by_auth.write() {
             Ok(mut m) => {
-                m.insert(
-                    auth_id,
-                    Reservation {
-                        account,
-                        amount,
-                        confirmed: false,
-                    },
-                );
+                m.insert(auth_id, reservation);
+                if let Ok(mut idx) = self.by_rrn.write() {
+                    // A duplicate RRN across two authorizations is a break the
+                    // reconciler reports. Keeping the first means clearing settles
+                    // against the authorization the acquirer actually got an
+                    // approval code for.
+                    idx.entry(rrn).or_insert(auth_id);
+                }
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    /// The authorization a presentment refers to, matched on RRN.
+    pub fn find_by_rrn(&self, rrn: &str) -> Option<(B256, Reservation)> {
+        let id = *self.by_rrn.read().ok()?.get(rrn)?;
+        let r = self.by_auth.read().ok()?.get(&id)?.clone();
+        Some((id, r))
+    }
+
+    /// Add to what a hold has settled, and close it once the authorized amount
+    /// is fully covered. Mirrors the contract so the two agree without asking.
+    pub fn record_capture(&self, auth_id: B256, amount_minor: i64) -> Option<Reservation> {
+        let mut m = self.by_auth.write().ok()?;
+        let r = m.get_mut(&auth_id)?;
+        r.captured_minor = r.captured_minor.saturating_add(amount_minor);
+        if r.captured_minor >= r.amount_minor {
+            r.closed = true;
+        }
+        Some(r.clone())
+    }
+
+    pub fn close(&self, auth_id: B256) {
+        if let Ok(mut m) = self.by_auth.write() {
+            if let Some(r) = m.get_mut(&auth_id) {
+                r.closed = true;
+            }
         }
     }
 
@@ -139,6 +194,7 @@ impl HoldBook {
     pub fn with_seen_capacity(capacity: usize) -> Self {
         HoldBook {
             by_auth: RwLock::new(HashMap::new()),
+            by_rrn: RwLock::new(HashMap::new()),
             seen: RwLock::new(SeenSet::with_capacity(capacity)),
         }
     }
@@ -162,7 +218,7 @@ impl HoldBook {
     }
 
     pub fn get(&self, auth_id: B256) -> Option<Reservation> {
-        self.by_auth.read().ok()?.get(&auth_id).copied()
+        self.by_auth.read().ok()?.get(&auth_id).cloned()
     }
 
     pub fn reserved_for(&self, account: Address) -> Reserved {
@@ -176,10 +232,14 @@ impl HoldBook {
         };
         let mut out = Reserved::default();
         for r in m.values().filter(|r| r.account == account) {
+            let amount = r.outstanding();
+            if amount == 0 {
+                continue;
+            }
             if r.confirmed {
-                out.confirmed = out.confirmed.saturating_add(r.amount);
+                out.confirmed = out.confirmed.saturating_add(amount);
             } else {
-                out.inflight = out.inflight.saturating_add(r.amount);
+                out.inflight = out.inflight.saturating_add(amount);
             }
         }
         out
@@ -209,10 +269,24 @@ mod tests {
         B256::repeat_byte(n)
     }
 
+    fn res(account: Address, amount: u128) -> Reservation {
+        Reservation {
+            account,
+            amount,
+            amount_minor: amount as i64,
+            currency: 840,
+            mcc: 5812,
+            rrn: format!("RRN{amount:09}"),
+            captured_minor: 0,
+            confirmed: false,
+            closed: false,
+        }
+    }
+
     #[test]
     fn a_new_reservation_counts_as_inflight_until_confirmed() {
         let book = HoldBook::new();
-        assert!(book.reserve(id(1), a(), 500));
+        assert!(book.reserve(id(1), res(a(), 500)));
         assert_eq!(
             book.reserved_for(a()),
             Reserved {
@@ -234,9 +308,9 @@ mod tests {
     #[test]
     fn reserving_the_same_authorization_twice_is_refused() {
         let book = HoldBook::new();
-        assert!(book.reserve(id(1), a(), 500));
+        assert!(book.reserve(id(1), res(a(), 500)));
         assert!(
-            !book.reserve(id(1), a(), 500),
+            !book.reserve(id(1), res(a(), 500)),
             "replay must not double reserve"
         );
         assert_eq!(book.reserved_for(a()).total(), 500);
@@ -248,7 +322,7 @@ mod tests {
         // reservation and with it the replay record, so presenting the same RRN
         // again produced a second approval for one transaction.
         let book = HoldBook::new();
-        assert!(book.reserve(id(1), a(), 500));
+        assert!(book.reserve(id(1), res(a(), 500)));
         book.release(id(1));
         assert_eq!(
             book.reserved_for(a()),
@@ -257,7 +331,7 @@ mod tests {
         );
         assert!(book.already_seen(id(1)));
         assert!(
-            !book.reserve(id(1), a(), 500),
+            !book.reserve(id(1), res(a(), 500)),
             "the same authorization was approved twice"
         );
     }
@@ -265,9 +339,9 @@ mod tests {
     #[test]
     fn a_confirmed_reservation_is_also_remembered() {
         let book = HoldBook::new();
-        book.reserve(id(1), a(), 500);
+        book.reserve(id(1), res(a(), 500));
         book.confirm(id(1));
-        assert!(!book.reserve(id(1), a(), 500));
+        assert!(!book.reserve(id(1), res(a(), 500)));
     }
 
     #[test]
@@ -275,7 +349,7 @@ mod tests {
         // Driven by remote input, so it cannot grow without limit.
         let book = HoldBook::with_seen_capacity(4);
         for n in 0..10u8 {
-            assert!(book.reserve(id(n), a(), 1), "id {n}");
+            assert!(book.reserve(id(n), res(a(), 1)), "id {n}");
             book.release(id(n));
         }
         // The recent ones are still remembered.
@@ -290,7 +364,7 @@ mod tests {
         // A lock that reverted never happened onchain. Keeping the reservation
         // would starve the account for nothing.
         let book = HoldBook::new();
-        book.reserve(id(1), a(), 500);
+        book.reserve(id(1), res(a(), 500));
         let released = book.release(id(1)).unwrap();
         assert_eq!(released.amount, 500);
         assert_eq!(book.reserved_for(a()), Reserved::default());
@@ -299,8 +373,8 @@ mod tests {
     #[test]
     fn reservations_do_not_bleed_between_accounts() {
         let book = HoldBook::new();
-        book.reserve(id(1), a(), 500);
-        book.reserve(id(2), b(), 900);
+        book.reserve(id(1), res(a(), 500));
+        book.reserve(id(2), res(b(), 900));
         assert_eq!(book.reserved_for(a()).total(), 500);
         assert_eq!(book.reserved_for(b()).total(), 900);
     }
@@ -308,10 +382,10 @@ mod tests {
     #[test]
     fn several_reservations_on_one_account_add_up() {
         let book = HoldBook::new();
-        book.reserve(id(1), a(), 100);
-        book.reserve(id(2), a(), 200);
+        book.reserve(id(1), res(a(), 100));
+        book.reserve(id(2), res(a(), 200));
         book.confirm(id(1));
-        book.reserve(id(3), a(), 300);
+        book.reserve(id(3), res(a(), 300));
         assert_eq!(
             book.reserved_for(a()),
             Reserved {
@@ -331,8 +405,8 @@ mod tests {
     #[test]
     fn a_total_that_would_overflow_saturates_rather_than_wrapping() {
         let book = HoldBook::new();
-        book.reserve(id(1), a(), u128::MAX);
-        book.reserve(id(2), a(), u128::MAX);
+        book.reserve(id(1), res(a(), u128::MAX));
+        book.reserve(id(2), res(a(), u128::MAX));
         assert_eq!(book.reserved_for(a()).inflight, u128::MAX);
         assert_eq!(book.reserved_for(a()).total(), u128::MAX);
     }
