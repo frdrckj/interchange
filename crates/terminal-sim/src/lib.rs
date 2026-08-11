@@ -1,0 +1,9 @@
+//! Traffic generator. Scripted scenarios, including the ones designed to break
+//! things, plus the batch clearing file the reconciler reads.
+
+pub mod builder;
+pub mod client;
+pub mod pans;
+pub mod scenarios;
+
+pub use client::Terminal;

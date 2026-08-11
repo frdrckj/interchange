@@ -22,6 +22,8 @@ ledger = { path = "crates/ledger" }
 chain = { path = "crates/chain" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "signal"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
 bytes = "1"
 thiserror = "2"
 anyhow = "1"

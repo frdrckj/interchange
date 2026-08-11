@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 iso8583.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+switch = { path = "../switch" }
 bytes.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
@@ -20,6 +23,9 @@ chrono.workspace = true
 clap.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
 
 [lints]
 workspace = true
