@@ -1,0 +1,1124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>interchange · protocol explainer</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fbfaf8;
+  --panel: #ffffff;
+  --ink: #1b1a17;
+  --ink-dim: #5f5b53;
+  --ink-faint: #8b857a;
+  --rule: #e2ded6;
+  --accent: #1f5f8b;
+  --good: #2c6e49;
+  --bad: #a3341f;
+  --warn: #8a5a00;
+  --warn-bg: #fdf3d8;
+  --bad-bg: #fbe9e4;
+  /* Ramp one: structure. Length header, MTI, bitmaps. */
+  --struct-a: #dce7ef;
+  --struct-b: #c9dbe8;
+  /* Ramp two: data elements, alternating so neighbours separate without rules. */
+  --de-a: #f2ece1;
+  --de-b: #e7ddcc;
+  --pin: #ffe9a8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16171a;
+    --panel: #1d1f23;
+    --ink: #e8e6e1;
+    --ink-dim: #a8a49b;
+    --ink-faint: #7b7770;
+    --rule: #2e3137;
+    --accent: #79b8e0;
+    --good: #7fc79b;
+    --bad: #e88a72;
+    --warn: #e0b355;
+    --warn-bg: #33290f;
+    --bad-bg: #3a201a;
+    --struct-a: #24333f;
+    --struct-b: #2e4453;
+    --de-a: #2a2722;
+    --de-b: #35302a;
+    --pin: #4a3c12;
+  }
+}
+* { box-sizing: border-box; }
+html { font-size: 100%; }
+/* One screen, no page scroll. The timeline at the bottom is the punchline for
+   whatever is in the wire pane, and a reader who has to scroll away from one to
+   see the other never puts them together. The panes scroll inside themselves
+   instead, which is also why there is no position: fixed anywhere. */
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  min-width: 320px;
+  height: 100dvh;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+/* Short or narrow viewports get the document back, so nothing is unreachable. */
+@media (max-width: 1023px), (max-height: 620px) {
+  body { height: auto; display: block; overflow: visible; }
+  main > section { max-height: none; }
+}
+h1, h2, h3 { font-weight: 600; margin: 0; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+
+/* ------------------------------------------------------------------ header */
+header {
+  display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+  padding: .45rem .8rem;
+  border-bottom: 1px solid var(--rule);
+  background: var(--panel);
+}
+header h1 { font-size: 15px; letter-spacing: .01em; }
+header h1 span { color: var(--ink-faint); font-weight: 400; }
+.spacer { flex: 1 1 auto; }
+.mode {
+  font-size: 12px; font-weight: 600; letter-spacing: .06em;
+  padding: .15rem .5rem; border-radius: 3px;
+  border: 1px solid currentColor;
+}
+.mode.live { color: var(--good); }
+.mode.replay { color: var(--accent); }
+.mode.failed { color: var(--bad); }
+label { font-size: 12px; color: var(--ink-dim); }
+select, button {
+  font: inherit; font-size: 13px;
+  color: var(--ink); background: var(--panel);
+  border: 1px solid var(--rule); border-radius: 4px;
+  padding: .25rem .5rem;
+}
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* ------------------------------------------------------------------ layout */
+main {
+  display: grid;
+  grid-template-columns: 56fr 44fr;
+  gap: 1px;
+  background: var(--rule);
+  border-bottom: 1px solid var(--rule);
+  min-height: 0;
+  overflow: hidden;
+}
+@media (max-width: 1023px) { main { grid-template-columns: 1fr; overflow: visible; } }
+main > section {
+  background: var(--bg);
+  padding: .6rem .8rem;
+  min-width: 0;
+  overflow-y: auto;
+}
+.pane-title {
+  font-size: 11px; font-weight: 700; letter-spacing: .1em;
+  color: var(--ink-faint); margin-bottom: .4rem;
+}
+
+/* -------------------------------------------------------------- the banner */
+.banner {
+  padding: .4rem .8rem; border-bottom: 1px solid var(--rule);
+  font-size: 12px; display: flex; gap: .5rem; align-items: baseline;
+}
+.banner.bad { background: var(--bad-bg); color: var(--bad); }
+.banner.warn { background: var(--warn-bg); color: var(--warn); }
+.banner strong { font-weight: 700; }
+.banner .mono { font-size: 12px; }
+
+/* ---------------------------------------------------------------- the wire */
+.msg {
+  background: var(--panel); border: 1px solid var(--rule); border-radius: 5px;
+  margin-bottom: .4rem; overflow: hidden;
+}
+/* The header is the toggle. One message is open at a time, which is what keeps
+   four of them and the timeline on the same screen. */
+.msg-head {
+  display: flex; align-items: baseline; gap: .5rem; width: 100%;
+  padding: .3rem .5rem; font-size: 13px; text-align: left;
+  border: 0; border-radius: 0; background: var(--panel); color: var(--ink);
+  cursor: pointer;
+}
+.msg-head:hover { background: var(--bg); }
+.msg:not(.collapsed) .msg-head { border-bottom: 1px solid var(--rule); }
+.msg-head .arrow { color: var(--ink-faint); font-size: 12px; width: 1em; }
+.msg-head .mti { font-weight: 700; font-family: ui-monospace, monospace; }
+.msg-head .len { margin-left: auto; color: var(--ink-faint); font-size: 11px; }
+.msg-head .caret { color: var(--ink-faint); font-size: 10px; width: 1em; }
+.msg.collapsed .msg-body { display: none; }
+.msg-body { padding: .45rem .5rem; }
+
+.hex {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.6;
+  margin-bottom: .45rem;
+}
+/* Each byte is its own box, so a line break can land between bytes but never
+   inside one. Spacing is margin rather than letter-spacing for the same
+   reason: letter-spacing pushes the two hex digits apart and "30 32" starts
+   reading as four separate things. */
+.hex span { display: inline-block; margin-right: .25em; }
+.hex span.gap { margin-right: .8em; }
+.hex b { font-weight: inherit; padding: .1em 0; }
+.hex b.s0 { background: var(--struct-a); }
+.hex b.s1 { background: var(--struct-b); }
+.hex b.d0 { background: var(--de-a); }
+.hex b.d1 { background: var(--de-b); }
+.hex b.hi { background: var(--pin); box-shadow: 0 0 0 1px var(--accent); }
+
+table.fields { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.fields td { padding: .08rem .35rem; vertical-align: top; }
+table.fields tr { cursor: default; }
+table.fields tr.hi { background: var(--pin); }
+table.fields tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+td.de {
+  width: 3.4em; white-space: nowrap;
+  color: var(--ink-faint); font-family: ui-monospace, monospace; font-size: 11px;
+}
+/* Wide enough that the long DE names stay on one line; two-line rows cost more
+   vertical room than the width does. */
+td.name { width: 15em; color: var(--ink-dim); white-space: nowrap; }
+td.val { font-family: ui-monospace, monospace; word-break: break-all; }
+.masked {
+  margin-left: .4rem; padding: 0 .25rem; border-radius: 2px;
+  font-family: ui-sans-serif, system-ui, sans-serif; font-size: 10px;
+  letter-spacing: .04em; text-transform: uppercase;
+  color: var(--warn); border: 1px solid currentColor;
+}
+
+.detail {
+  margin-top: .4rem; padding: .4rem .5rem;
+  border-left: 3px solid var(--accent); background: var(--bg);
+  font-size: 12px; color: var(--ink-dim);
+}
+.detail dl { display: grid; grid-template-columns: 6.5em 1fr; gap: .1rem .6rem; margin: 0; }
+.detail dt { color: var(--ink-faint); }
+.detail dd { margin: 0; font-family: ui-monospace, monospace; word-break: break-all; color: var(--ink); }
+.bits { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .35rem; }
+.bits span {
+  font-family: ui-monospace, monospace; font-size: 12px;
+  padding: .05rem .3rem; border-radius: 3px;
+  background: var(--struct-b); color: var(--ink);
+}
+
+/* --------------------------------------------------------------- the chain */
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 0 .75rem; font-size: 12px; }
+.kv dt { color: var(--ink-faint); }
+.kv dd { margin: 0; font-family: ui-monospace, monospace; text-align: right; }
+.card {
+  background: var(--panel); border: 1px solid var(--rule); border-radius: 5px;
+  padding: .45rem .55rem; margin-bottom: .45rem;
+}
+.card h3 { font-size: 11px; letter-spacing: .06em; color: var(--ink-faint); margin-bottom: .3rem; }
+.acct { margin-bottom: .35rem; }
+.acct:last-child { margin-bottom: 0; }
+.acct .who { font-size: 11px; color: var(--ink-dim); margin-bottom: 0; }
+.money { display: flex; gap: .5rem; font-size: 12px; }
+.money .cell { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
+.money .cell i { font-style: normal; font-size: 10px; color: var(--ink-faint); }
+.money .cell b {
+  font-weight: 400; font-family: ui-monospace, monospace;
+  white-space: nowrap;
+}
+.money .cell.held b { color: var(--warn); font-weight: 700; }
+.money .cell:last-child { text-align: right; }
+.money .cell:nth-child(2) { text-align: center; }
+.bar { display: flex; height: 4px; border-radius: 2px; overflow: hidden; background: var(--rule); margin: .2rem 0 0; }
+.bar i { display: block; }
+.bar i.held { background: var(--warn); }
+.bar i.free { background: var(--good); }
+.hold-row { font-size: 11px; padding: .2rem 0; border-top: 1px solid var(--rule); }
+.hold-row:first-child { border-top: 0; }
+.hold-row .id { font-family: ui-monospace, monospace; color: var(--ink-dim); }
+.tag {
+  font-size: 11px; letter-spacing: .04em; text-transform: uppercase;
+  padding: 0 .3rem; border-radius: 3px; border: 1px solid currentColor;
+}
+.tag.active { color: var(--accent); }
+.tag.captured { color: var(--good); }
+.tag.released, .tag.expired { color: var(--ink-faint); }
+.tag.exposed { color: var(--bad); }
+.kv dd.owed { color: var(--bad); font-weight: 700; }
+.checks { font-size: 11px; margin-top: .2rem; }
+.checks div { display: flex; gap: .4rem; padding: 0; }
+.checks .ok { color: var(--good); }
+.checks .no { color: var(--bad); font-weight: 600; }
+.checks .detail-text { color: var(--ink-faint); margin-left: auto; font-family: ui-monospace, monospace; }
+
+/* ------------------------------------------------------------- the bottom */
+footer { padding: .5rem .8rem .6rem; background: var(--panel); border-top: 1px solid var(--rule); }
+.track {
+  position: relative; height: 46px; margin: .1rem 0 .4rem;
+  border-bottom: 1px solid var(--rule);
+}
+.track .ev {
+  position: absolute; top: 8px; transform: translateX(-50%);
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--ink-faint); border: 2px solid var(--panel);
+}
+.track .ev.tx { background: var(--accent); }
+.track .ev.chain { background: var(--good); }
+.track .ev.fail { background: var(--bad); }
+.track .ev.now { background: var(--ink); }
+.track .lbl {
+  position: absolute; top: 20px; transform: translateX(-50%);
+  font-size: 11px; color: var(--ink-faint); white-space: nowrap;
+}
+.track .skip {
+  position: absolute; top: 4px; transform: translateX(-50%);
+  font-size: 11px; color: var(--warn); background: var(--warn-bg);
+  border-radius: 3px; padding: 0 .3rem; white-space: nowrap;
+}
+.controls { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.controls .grow { flex: 1 1 12rem; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+.hint { font-size: 12px; color: var(--ink-faint); margin-top: .5rem; }
+.hint kbd {
+  font-family: ui-monospace, monospace; font-size: 11px;
+  border: 1px solid var(--rule); border-radius: 3px; padding: 0 .25rem;
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>interchange <span>· protocol explainer</span></h1>
+  <span id="mode" class="mode replay">REPLAY</span>
+  <span class="spacer"></span>
+  <label for="scenario">scenario</label>
+  <select id="scenario"></select>
+</header>
+
+<div id="banners"></div>
+
+<main>
+  <section id="wire-pane">
+    <div class="pane-title">WIRE</div>
+    <div id="wire"></div>
+  </section>
+
+  <section>
+    <div class="pane-title">CHAIN</div>
+
+    <div class="card">
+      <dl class="kv">
+        <dt>block</dt><dd id="block">waiting</dd>
+        <dt>vault</dt><dd id="vault">waiting</dd>
+        <dt>chain</dt><dd id="chainid">waiting</dd>
+        <dt>exposure</dt><dd id="exposure">0.00 USD</dd>
+      </dl>
+    </div>
+
+    <div class="card">
+      <h3>ACCOUNTS</h3>
+      <div id="accounts"></div>
+    </div>
+
+    <div class="card">
+      <h3>HOLDS</h3>
+      <div id="holds"><span class="hint">none yet</span></div>
+    </div>
+
+    <div class="card">
+      <h3>LAST DECISION</h3>
+      <div id="decision"><span class="hint">waiting</span></div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="track" id="track"></div>
+  <div class="controls">
+    <button id="playpause">pause</button>
+    <button id="restart">restart</button>
+    <span class="grow"><input type="range" id="scrub" min="0" max="0" value="0" aria-label="playback position"></span>
+    <span class="hint mono" id="clock">0 ms</span>
+  </div>
+  <div class="controls" style="margin-top:.5rem">
+    <button id="tap">tap card</button>
+    <button id="failchain">fail the chain write</button>
+    <button id="advance">advance to clearing</button>
+    <button id="reset">reset</button>
+  </div>
+  <p class="hint">
+    Field rows are focusable: <kbd>↑</kbd><kbd>↓</kbd> to move, <kbd>Enter</kbd> to pin a
+    field to the hex above it, <kbd>Esc</kbd> to unpin.
+  </p>
+</footer>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------- constants
+const FIXTURES = ["chain-fail", "happy-path", "tip-adjust", "insufficient-funds",
+                  "duplicate-rrn", "expiry"];
+const DEFAULT_SCENARIO = "chain-fail";
+const LIVE_TIMEOUT_MS = 1500;
+// Anything longer than this is a day passing, not a transaction taking a while.
+const GAP_LIMIT_MS = 5000;
+const GAP_SHOWN_MS = 800;
+const MAX_MESSAGES = 6;
+const CURRENCIES = { 840: "USD", 392: "JPY", 414: "KWD", 826: "GBP", 978: "EUR", 360: "IDR" };
+const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// -------------------------------------------------------------------- money
+//
+// Every amount on the wire is an integer in the currency's minor units, and
+// some of them are larger than a double can hold exactly. Nothing here converts
+// to Number: the string goes to BigInt and comes back out as a string.
+function money(minor, exponent) {
+  let n;
+  try { n = BigInt(minor); } catch { return String(minor); }
+  const neg = n < 0n;
+  if (neg) n = -n;
+  const e = Number(exponent) || 0;
+  const digits = n.toString().padStart(e + 1, "0");
+  const whole = digits.slice(0, digits.length - e);
+  const frac = e ? "." + digits.slice(digits.length - e) : "";
+  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return (neg ? "-" : "") + grouped + frac;
+}
+function withCcy(minor, exponent, code) {
+  return money(minor, exponent) + " " + (CURRENCIES[code] || code || "");
+}
+function shortHash(h) {
+  if (!h) return "waiting";
+  return h.length > 14 ? h.slice(0, 8) + "…" + h.slice(-4) : h;
+}
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+// -------------------------------------------------------------------- state
+//
+// One object rebuilt from seq 0 whenever the scrubber moves. Reverse
+// transitions are not attempted anywhere: a full replay is always correct and
+// this is a few hundred events at most.
+function blank() {
+  return {
+    mode: "replay", scenario: DEFAULT_SCENARIO,
+    chain: { chain_id: null, block: null, vault: "", delegate: "" },
+    accounts: [], holds: new Map(), exposure: null,
+    messages: [], decision: null, marks: [],
+    lastSeq: -1, gaps: [], invariant: null, skipped: [],
+  };
+}
+let state = blank();
+let session = { events: [], duration: 0, source: "replay" };
+let player = { at: 0, playing: false, timer: null, started: 0, offset: 0 };
+let pinned = null;
+
+function apply(env) {
+  if (state.lastSeq >= 0 && env.seq !== state.lastSeq + 1) {
+    state.gaps.push({ from: state.lastSeq, to: env.seq });
+  }
+  state.lastSeq = env.seq;
+  const p = env.payload || {};
+
+  switch (env.type) {
+    case "session.hello":
+      state.scenario = p.scenario || state.scenario;
+      state.chain = p.chain || state.chain;
+      state.accounts = (p.accounts || []).map(a => ({ ...a }));
+      break;
+
+    case "iso.rx":
+    case "iso.tx":
+      state.messages.push({ ...p, t_ms: env.t_ms, seq: env.seq });
+      state.marks.push({
+        t: env.t_ms, kind: env.type === "iso.tx" ? "tx" : "rx",
+        label: p.mti + (env.type === "iso.tx" ? " out" : " in"),
+      });
+      break;
+
+    case "auth.decision":
+      state.decision = p;
+      break;
+
+    case "chain.submitted":
+      state.marks.push({ t: env.t_ms, kind: "chain", label: p.call + "() sent" });
+      break;
+
+    case "chain.confirmed":
+      if (p.block != null) state.chain = { ...state.chain, block: p.block };
+      state.marks.push({
+        t: env.t_ms, kind: "chain",
+        label: p.call + "() confirmed" + (p.latency_ms != null ? " " + p.latency_ms + "ms" : ""),
+      });
+      break;
+
+    case "chain.failed":
+      state.marks.push({ t: env.t_ms, kind: "fail", label: p.call + "() " + p.reason });
+      break;
+
+    case "vault.state":
+      if (p.block != null) state.chain = { ...state.chain, block: p.block };
+      state.accounts = state.accounts.map((a, i) => {
+        const u = (p.accounts || [])[i];
+        return u ? { ...a, ...u } : a;
+      });
+      if ((p.accounts || []).length > state.accounts.length) {
+        state.accounts = p.accounts.map(a => ({ currency: 840, currency_exponent: 2, ...a }));
+      }
+      state.invariant = checkVault(state.accounts);
+      break;
+
+    case "hold.state":
+      state.holds.set(p.auth_id, { ...p });
+      break;
+
+    case "exposure.raised":
+      state.exposure = { ...p };
+      break;
+
+    case "clock.advance":
+      state.marks.push({ t: env.t_ms, kind: "fail", label: p.label || "time passes" });
+      break;
+  }
+}
+
+// The one arithmetic claim the vault makes, checked in the browser rather than
+// taken on trust. A page that quietly renders an impossible balance is worse
+// than one that says the numbers do not add up.
+function checkVault(accounts) {
+  for (const a of accounts) {
+    try {
+      if (BigInt(a.balance_minor) !== BigInt(a.held_minor) + BigInt(a.available_minor)) {
+        return a.id + ": balance " + a.balance_minor + " is not held " + a.held_minor +
+               " plus available " + a.available_minor;
+      }
+    } catch { return a.id + ": an amount is not an integer"; }
+  }
+  return null;
+}
+
+function rebuild(upto) {
+  wireSig = null;
+  openSeq = null;
+  state = blank();
+  state.mode = session.source;
+  for (let i = 0; i <= upto && i < session.events.length; i++) apply(session.events[i]);
+  render();
+}
+
+// ------------------------------------------------------------------ the wire
+function segClass(seg, i) {
+  if (seg.kind !== "field") return "s" + (i % 2);
+  return "d" + (i % 2);
+}
+
+function renderMessage(m, index, open) {
+  const wrap = el("div", "msg" + (open ? "" : " collapsed"));
+  const head = el("button", "msg-head");
+  head.type = "button";
+  head.setAttribute("aria-expanded", String(open));
+  head.appendChild(el("span", "caret", open ? "▾" : "▸"));
+  head.appendChild(el("span", "arrow", m.direction === "tx" ? "←" : "→"));
+  head.appendChild(el("span", "mti", m.mti));
+  head.appendChild(el("span", "", m.mti_label || ""));
+  head.appendChild(el("span", "len", m.byte_length + " bytes"));
+  head.addEventListener("click", () => {
+    openSeq = open ? -1 : m.seq;
+    renderWire();
+  });
+  wrap.appendChild(head);
+
+  if (!open) return wrap;
+
+  const body = el("div", "msg-body");
+  const hex = el("div", "hex");
+  // Every byte belongs to exactly one segment, so the grid is built from the
+  // segments rather than from the raw string. If they disagreed, this would
+  // come out visibly short, which is the failure we want.
+  m.segments.forEach((seg, i) => {
+    const b = el("b", segClass(seg, i));
+    b.dataset.seg = String(i);
+    b.tabIndex = -1;
+    const bytes = (seg.hex || "").match(/../g) || [];
+    bytes.forEach((byte, k) => {
+      const abs = seg.offset + k;
+      b.appendChild(el("span", (abs + 1) % 8 === 0 ? "gap" : null, byte));
+    });
+    b.addEventListener("mouseenter", () => highlight(index, i, false));
+    b.addEventListener("mouseleave", () => highlight(index, null, false));
+    b.addEventListener("click", () => highlight(index, i, true));
+    hex.appendChild(b);
+  });
+  body.appendChild(hex);
+
+  const table = el("table", "fields");
+  const tbody = document.createElement("tbody");
+  m.segments.forEach((seg, i) => {
+    const tr = document.createElement("tr");
+    tr.tabIndex = 0;
+    tr.dataset.seg = String(i);
+    tr.dataset.msg = String(index);
+    const isRedacted = seg.de != null && (m.redacted || []).includes(seg.de);
+    tr.appendChild(el("td", "de", seg.de != null ? "DE " + seg.de : ""));
+    tr.appendChild(el("td", "name", seg.label));
+    const val = el("td", "val", seg.decoded || seg.raw || "");
+    if (isRedacted) {
+      const tag = el("span", "masked", "masked");
+      tag.title = "masked in the switch, before the event left the process";
+      val.appendChild(tag);
+    }
+    tr.appendChild(val);
+    tr.addEventListener("mouseenter", () => highlight(index, i, false));
+    tr.addEventListener("mouseleave", () => highlight(index, null, false));
+    tr.addEventListener("focus", () => highlight(index, i, false));
+    tr.addEventListener("click", () => highlight(index, i, true));
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  body.appendChild(table);
+  body.appendChild(el("div", "detail-slot"));
+  wrap.appendChild(body);
+  return wrap;
+}
+
+function renderDetail(slot, seg) {
+  slot.textContent = "";
+  if (!seg) return;
+  const d = el("div", "detail");
+  const dl = document.createElement("dl");
+  const rows = [
+    ["segment", seg.de != null ? "DE " + seg.de : seg.kind.replace(/_/g, " ")],
+    ["name", seg.label],
+    ["format", seg.format || "fixed"],
+    ["offset", seg.offset + " .. " + (seg.offset + seg.length - 1) + " (" + seg.length + " bytes)"],
+    ["raw", seg.raw != null ? seg.raw : seg.hex],
+    ["decoded", seg.decoded != null ? seg.decoded : ""],
+  ];
+  for (const [k, v] of rows) {
+    if (v === "" || v == null) continue;
+    dl.appendChild(el("dt", null, k));
+    dl.appendChild(el("dd", null, String(v)));
+  }
+  d.appendChild(dl);
+  if (seg.bits_set && seg.bits_set.length) {
+    const bits = el("div", "bits");
+    for (const b of seg.bits_set) bits.appendChild(el("span", null, "bit " + b + " → DE " + b));
+    d.appendChild(el("div", "", "bits set:"));
+    d.appendChild(bits);
+  }
+  slot.appendChild(d);
+}
+
+function highlight(msgIndex, segIndex, pin) {
+  if (pinned && !pin && pinned.msg === msgIndex && segIndex === null) return;
+  if (pin) {
+    pinned = (pinned && pinned.msg === msgIndex && pinned.seg === segIndex)
+      ? null : { msg: msgIndex, seg: segIndex };
+  }
+  const active = pin || !pinned ? (pinned || (segIndex === null ? null : { msg: msgIndex, seg: segIndex }))
+                                : pinned;
+  paint(active);
+}
+
+function paint(active) {
+  const panes = document.querySelectorAll("#wire .msg");
+  panes.forEach((pane, mi) => {
+    pane.querySelectorAll(".hex b, table.fields tr").forEach(n => n.classList.remove("hi"));
+    const slot = pane.querySelector(".detail-slot");
+    if (!active || active.msg !== mi || active.seg === null) { if (slot) slot.textContent = ""; return; }
+    const sel = '[data-seg="' + active.seg + '"]';
+    pane.querySelectorAll(".hex b" + sel + ", table.fields tr" + sel)
+        .forEach(n => n.classList.add("hi"));
+    const m = visibleMessages()[mi];
+    if (slot && m) renderDetail(slot, m.segments[active.seg]);
+  });
+}
+
+function visibleMessages() {
+  return state.messages.slice(-MAX_MESSAGES);
+}
+
+// Rebuilding this pane throws away keyboard focus and the pinned field, and in
+// live mode the vault reports itself twice a second. So it is rebuilt only when
+// the messages themselves changed, and even then the focused row is put back.
+let wireSig = null;
+/// Which message is expanded. null follows the newest, which is what a reader
+/// watching a live session wants; a click pins one open instead.
+let openSeq = null;
+
+function isOpen(m, newest) {
+  return openSeq === null ? m.seq === newest : openSeq === m.seq;
+}
+
+function renderWire() {
+  const host = document.getElementById("wire");
+  const last = state.messages[state.messages.length - 1];
+  const sig = state.messages.length + ":" + (last ? last.seq : -1) + ":" + openSeq;
+  if (sig === wireSig && host.childElementCount) {
+    paint(pinned);
+    return;
+  }
+  wireSig = sig;
+
+  const focused = document.activeElement;
+  const restore = focused && focused.tagName === "TR" && focused.dataset.seg
+    ? { msg: focused.dataset.msg, seg: focused.dataset.seg } : null;
+
+  host.textContent = "";
+  const hidden = state.messages.length - MAX_MESSAGES;
+  if (hidden > 0) {
+    host.appendChild(el("p", "hint", hidden + " earlier message" + (hidden > 1 ? "s" : "") + " collapsed"));
+  }
+  if (!state.messages.length) {
+    host.appendChild(el("p", "hint", "no messages yet"));
+    return;
+  }
+  const newest = last ? last.seq : -1;
+  visibleMessages().forEach((m, i) => host.appendChild(renderMessage(m, i, isOpen(m, newest))));
+  paint(pinned);
+  if (restore) {
+    const row = host.querySelector(
+      'tr[data-msg="' + restore.msg + '"][data-seg="' + restore.seg + '"]');
+    if (row) row.focus();
+  }
+  // The pane scrolls inside itself, so keep whatever is open in view rather
+  // than leaving the reader looking at a collapsed header.
+  const opened = host.querySelector(".msg:not(.collapsed)");
+  if (opened && openSeq === null) {
+    opened.scrollIntoView({ block: "nearest", behavior: REDUCED ? "auto" : "smooth" });
+  }
+}
+
+// ----------------------------------------------------------------- the chain
+function renderChain() {
+  document.getElementById("block").textContent = state.chain.block ?? "waiting";
+  document.getElementById("vault").textContent = shortHash(state.chain.vault);
+  document.getElementById("chainid").textContent = state.chain.chain_id ?? "waiting";
+
+  const host = document.getElementById("accounts");
+  host.textContent = "";
+  if (!state.accounts.length) host.appendChild(el("span", "hint", "no accounts"));
+  for (const a of state.accounts) {
+    const box = el("div", "acct");
+    const who = el("div", "who");
+    who.appendChild(el("span", "", a.id + "  "));
+    who.appendChild(el("span", "mono", a.pan_masked || ""));
+    box.appendChild(who);
+
+    // Three numbers on one line. Stacked they read as a list of unrelated
+    // facts; side by side the reader can see that the first is the other two
+    // added together, which is the invariant the page checks anyway.
+    const e = a.currency_exponent ?? 2;
+    const row = el("div", "money");
+    for (const [k, v] of [["balance", a.balance_minor], ["held", a.held_minor],
+                          ["available", a.available_minor]]) {
+      const cell = el("span", k === "held" && v !== "0" ? "cell held" : "cell");
+      cell.appendChild(el("i", null, k));
+      cell.appendChild(el("b", null, money(v ?? "0", e)));
+      row.appendChild(cell);
+    }
+    box.appendChild(row);
+
+    // A held slice next to a free slice, sized from the integers themselves.
+    try {
+      const bal = BigInt(a.balance_minor || "0");
+      const held = BigInt(a.held_minor || "0");
+      if (bal > 0n) {
+        const pct = Number((held * 1000n) / bal) / 10;
+        const bar = el("div", "bar");
+        const h = el("i", "held"); h.style.width = pct + "%";
+        const f = el("i", "free"); f.style.width = (100 - pct) + "%";
+        bar.append(h, f);
+        box.appendChild(bar);
+      }
+    } catch { /* a malformed amount is already reported by the invariant check */ }
+    host.appendChild(box);
+  }
+
+  const hh = document.getElementById("holds");
+  hh.textContent = "";
+  if (!state.holds.size) hh.appendChild(el("span", "hint", "none yet"));
+  for (const h of state.holds.values()) {
+    const row = el("div", "hold-row");
+    const top = el("div", "");
+    top.style.display = "flex";
+    top.style.gap = ".4rem";
+    top.style.alignItems = "baseline";
+    top.appendChild(el("span", "id", shortHash(h.auth_id)));
+    top.appendChild(el("span", "tag " + h.status, h.status));
+    const amt = el("span", "mono", money(h.amount_minor, 2));
+    amt.style.marginLeft = "auto";
+    top.appendChild(amt);
+    row.appendChild(top);
+    const sub = el("div", "hint");
+    sub.textContent = "MCC " + h.mcc + " · tolerance " + (h.tolerance_bps / 100) +
+      "% · up to " + money(h.max_capturable_minor, 2) +
+      (Number(h.captured_total_minor) ? " · captured " + money(h.captured_total_minor, 2) : "");
+    row.appendChild(sub);
+    hh.appendChild(row);
+  }
+
+  const dh = document.getElementById("decision");
+  dh.textContent = "";
+  const d = state.decision;
+  if (!d) {
+    dh.appendChild(el("span", "hint", "waiting"));
+  } else {
+    const head = el("div", "");
+    head.style.display = "flex";
+    head.style.gap = ".4rem";
+    head.style.alignItems = "baseline";
+    const tag = el("span", "tag " + (d.outcome === "approve" ? "captured" : "exposed"),
+                   d.response_code + " " + d.outcome);
+    head.appendChild(tag);
+    head.appendChild(el("span", "", d.response_label || ""));
+    const t = el("span", "hint mono", d.decision_us + " µs");
+    t.style.marginLeft = "auto";
+    head.appendChild(t);
+    dh.appendChild(head);
+    dh.appendChild(el("div", "hint",
+      withCcy(d.amount_minor, d.currency_exponent, d.currency) +
+      " · MCC " + d.mcc + " " + (d.mcc_label || "") +
+      (d.auth_code ? " · auth " + d.auth_code : "")));
+    const checks = el("div", "checks");
+    for (const c of d.checks || []) {
+      const line = el("div", "");
+      line.appendChild(el("span", c.passed ? "ok" : "no", c.passed ? "✓" : "✗"));
+      line.appendChild(el("span", c.passed ? "" : "no", c.name.replace(/_/g, " ")));
+      if (c.detail) line.appendChild(el("span", "detail-text", c.detail));
+      checks.appendChild(line);
+    }
+    dh.appendChild(checks);
+  }
+
+  const ex = document.getElementById("exposure");
+  if (state.exposure) {
+    ex.textContent = withCcy(state.exposure.net_exposure_minor,
+                             state.exposure.currency_exponent, state.exposure.currency);
+    ex.className = "owed";
+  } else {
+    ex.textContent = "0.00 USD";
+    ex.className = "";
+  }
+}
+
+// -------------------------------------------------------------- the banners
+function renderBanners() {
+  const host = document.getElementById("banners");
+  host.textContent = "";
+  const add = (cls, strong, rest) => {
+    const b = el("div", "banner " + cls);
+    b.appendChild(el("strong", null, strong));
+    b.appendChild(el("span", null, rest));
+    host.appendChild(b);
+  };
+
+  if (state.exposure) {
+    add("bad", "Exposed.",
+      "The acquirer holds an approval for " +
+      withCcy(state.exposure.amount_minor, state.exposure.currency_exponent, state.exposure.currency) +
+      " that nothing onchain backs. Cause: " + state.exposure.cause +
+      ". A " + state.exposure.reversal_mti + " advice went back down the link, which is the only " +
+      "mechanism there is: the 0110 had already left.");
+  }
+  if (state.invariant) {
+    add("bad", "Vault arithmetic does not hold.", state.invariant);
+  }
+  if (state.gaps.length) {
+    add("warn", "Events were dropped.",
+      "The sequence jumped, so what is drawn below is incomplete: " +
+      state.gaps.map(g => g.from + " → " + g.to).join(", "));
+  }
+  for (const s of state.skipped) {
+    add("warn", "Time skipped.", s);
+  }
+}
+
+// -------------------------------------------------------------- the timeline
+function renderTrack() {
+  const host = document.getElementById("track");
+  host.textContent = "";
+  if (!state.marks.length) return;
+  const total = Math.max(1, session.duration);
+
+  // Position by time, then push right so no two marks overlap. A pure time
+  // scale piles the whole authorization onto the left edge, because the
+  // interesting part takes four milliseconds and the settlement that follows
+  // takes a quarter of a second. Order is the thing being taught here, so
+  // order is what has to stay readable; the exact time rides along in the
+  // label, where it cannot be misread off a pixel position.
+  // Labels are centred on their mark, so the track needs a margin at both ends
+  // or the first and last ones hang off the edge of the page.
+  const room = Math.min(14, 84 / state.marks.length);
+  let prev = 4 - room;
+  const placed = state.marks.map(m => {
+    const x = Math.max(Math.min(92, (m.t / total) * 92), prev + room);
+    prev = x;
+    return { ...m, x };
+  });
+
+  placed.forEach((m, i) => {
+    const dot = el("i", "ev " + m.kind);
+    dot.style.left = m.x + "%";
+    host.appendChild(dot);
+    const l = el("span", "lbl", m.label + " · " + m.t + "ms");
+    l.style.left = m.x + "%";
+    // Alternate rows so long labels on adjacent marks do not collide.
+    l.style.top = (20 + (i % 2) * 12) + "px";
+    host.appendChild(l);
+  });
+}
+
+// ------------------------------------------------------------------ renderer
+let renderQueued = false;
+function render() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    renderBanners();
+    renderWire();
+    renderChain();
+    renderTrack();
+    const scrub = document.getElementById("scrub");
+    scrub.max = String(Math.max(0, session.events.length - 1));
+    scrub.value = String(player.at);
+    const last = session.events[player.at];
+    document.getElementById("clock").textContent = last ? last.t_ms + " ms" : "0 ms";
+  });
+}
+
+function setMode(kind, text) {
+  const m = document.getElementById("mode");
+  m.className = "mode " + kind;
+  m.textContent = text;
+}
+
+// -------------------------------------------------------------- the player
+//
+// Gap compression exists because one of the six scenarios has a day in the
+// middle of it. Without this the page looks frozen, and a visitor reads frozen
+// as broken rather than as "clearing happens tomorrow".
+function schedule() {
+  clearTimeout(player.timer);
+  if (!player.playing) return;
+  const next = session.events[player.at + 1];
+  if (!next) { player.playing = false; syncButtons(); return; }
+  const here = session.events[player.at];
+  let wait = Math.max(0, next.t_ms - (here ? here.t_ms : 0));
+  const forced = next.type === "clock.advance" && next.payload && next.payload.compress;
+  if (wait > GAP_LIMIT_MS || forced) {
+    state.skipped.push(describeGap(wait, next));
+    wait = GAP_SHOWN_MS;
+  }
+  if (REDUCED) wait = Math.min(wait, 120);
+  player.timer = setTimeout(() => {
+    player.at += 1;
+    apply(session.events[player.at]);
+    render();
+    schedule();
+  }, wait);
+}
+
+function describeGap(ms, ev) {
+  if (ev.payload && ev.payload.label) return "skipped: " + ev.payload.label;
+  const days = ms / 86400000;
+  if (days >= 1) return "skipped " + Math.round(days) + " day" + (days >= 2 ? "s" : "");
+  const mins = ms / 60000;
+  if (mins >= 1) return "skipped " + Math.round(mins) + " min";
+  return "skipped " + Math.round(ms / 1000) + " s";
+}
+
+function syncButtons() {
+  document.getElementById("playpause").textContent = player.playing ? "pause" : "play";
+  const live = session.source === "live";
+  document.getElementById("playpause").disabled = live;
+  document.getElementById("restart").disabled = live;
+  document.getElementById("scrub").disabled = live;
+}
+
+function play() { player.playing = true; syncButtons(); schedule(); }
+function pause() { player.playing = false; clearTimeout(player.timer); syncButtons(); }
+function restart() {
+  pause();
+  player.at = 0;
+  pinned = null;
+  rebuild(0);
+  play();
+}
+function seek(i) {
+  pause();
+  player.at = Math.max(0, Math.min(i, session.events.length - 1));
+  rebuild(player.at);
+}
+
+// ------------------------------------------------------------------ loading
+//
+// Script injection rather than fetch, because the page has to work when it is
+// opened straight off the filesystem, and fetch of a sibling file from file://
+// is blocked. The recorder writes both forms of every fixture.
+function loadFixture(name) {
+  return new Promise((resolve, reject) => {
+    if (window.__FIXTURES__ && window.__FIXTURES__[name]) return resolve(window.__FIXTURES__[name]);
+    const s = document.createElement("script");
+    s.src = "./fixtures/" + name + ".js";
+    s.onload = () => {
+      const f = window.__FIXTURES__ && window.__FIXTURES__[name];
+      f ? resolve(f) : reject(new Error(name + " loaded but defined nothing"));
+    };
+    s.onerror = () => reject(new Error("could not load ./fixtures/" + name + ".js"));
+    document.head.appendChild(s);
+  });
+}
+
+async function startReplay(name) {
+  pause();
+  let f;
+  try {
+    f = await loadFixture(name);
+  } catch (e) {
+    setMode("failed", "NO FIXTURE");
+    document.getElementById("wire").textContent = "";
+    document.getElementById("wire").appendChild(el("p", "hint", String(e.message)));
+    return;
+  }
+  session = {
+    events: f.events || [],
+    duration: f.duration_ms || (f.events && f.events.length ? f.events[f.events.length - 1].t_ms : 1),
+    source: "replay",
+  };
+  setMode("replay", "REPLAY");
+  document.getElementById("scenario").value = name;
+  player.at = 0;
+  pinned = null;
+  rebuild(0);
+  play();
+}
+
+function startLive() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = proto + "//" + (location.host || "127.0.0.1:8081") + "/events";
+  let settled = false;
+  let ws;
+  try { ws = new WebSocket(url); } catch { return startReplay(currentScenario()); }
+
+  const giveUp = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    try { ws.close(); } catch { /* already gone */ }
+    startReplay(currentScenario());
+  }, LIVE_TIMEOUT_MS);
+
+  ws.onopen = () => {
+    settled = true;
+    clearTimeout(giveUp);
+    session = { events: [], duration: 1, source: "live" };
+    state = blank();
+    state.mode = "live";
+    setMode("live", "LIVE");
+    syncButtons();
+    render();
+  };
+  ws.onmessage = ev => {
+    let env;
+    try { env = JSON.parse(ev.data); } catch { return; }
+    session.events.push(env);
+    session.duration = Math.max(session.duration, env.t_ms || 0);
+    player.at = session.events.length - 1;
+    apply(env);
+    render();
+  };
+  ws.onerror = () => { /* onclose does the work */ };
+  ws.onclose = () => {
+    clearTimeout(giveUp);
+    if (!settled) { settled = true; startReplay(currentScenario()); return; }
+    if (session.source === "live") setMode("failed", "DISCONNECTED");
+  };
+}
+
+function currentScenario() {
+  return document.getElementById("scenario").value || DEFAULT_SCENARIO;
+}
+
+// ----------------------------------------------------------------- controls
+async function post(path, body) {
+  try {
+    await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+  } catch { /* the mode indicator already says whether we are connected */ }
+}
+
+function wireControls() {
+  const sel = document.getElementById("scenario");
+  for (const f of FIXTURES) sel.appendChild(new Option(f, f));
+  sel.value = DEFAULT_SCENARIO;
+  sel.addEventListener("change", () => {
+    if (session.source === "live") post("/demo/tap", { scenario: sel.value });
+    else startReplay(sel.value);
+  });
+
+  document.getElementById("playpause").addEventListener("click", () => player.playing ? pause() : play());
+  document.getElementById("restart").addEventListener("click", restart);
+  document.getElementById("scrub").addEventListener("input", e => seek(Number(e.target.value)));
+
+  document.getElementById("tap").addEventListener("click", () => {
+    session.source === "live" ? post("/demo/tap", { scenario: currentScenario() }) : restart();
+  });
+  document.getElementById("failchain").addEventListener("click", () => {
+    session.source === "live" ? post("/demo/fail-next-lock") : startReplay("chain-fail");
+  });
+  document.getElementById("advance").addEventListener("click", () => {
+    if (session.source === "live") return post("/demo/advance-clearing");
+    const i = session.events.findIndex(e => e.type === "clock.advance");
+    i >= 0 ? seek(i) : seek(session.events.length - 1);
+  });
+  document.getElementById("reset").addEventListener("click", () => {
+    session.source === "live" ? post("/demo/reset") : restart();
+  });
+
+  // Keyboard: the field rows are the interactive surface, so they carry the
+  // arrow keys rather than the document doing hit testing.
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape") { pinned = null; paint(null); return; }
+    const row = document.activeElement;
+    if (!row || row.tagName !== "TR" || !row.dataset.seg) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const next = e.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
+      if (next) next.focus();
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      highlight(Number(row.dataset.msg), Number(row.dataset.seg), true);
+    }
+  });
+}
+
+// -------------------------------------------------------------------- start
+wireControls();
+syncButtons();
+{
+  const params = new URLSearchParams(location.search);
+  const wanted = params.get("scenario");
+  if (wanted && FIXTURES.includes(wanted)) document.getElementById("scenario").value = wanted;
+  const mode = params.get("mode");
+  // file:// has no host to open a socket against, so do not spend 1500 ms
+  // finding that out.
+  if (mode === "replay" || location.protocol === "file:") startReplay(currentScenario());
+  else startLive();
+}
+</script>
+</body>
+</html>

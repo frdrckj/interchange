@@ -9,8 +9,20 @@ RPC="http://127.0.0.1:$PORT"
 MN="test test test test test test test test test test test junk"
 mkdir -p run
 
-cleanup() { [ -n "${ANVIL_PID:-}" ] && kill "$ANVIL_PID" 2>/dev/null; }
+cleanup() {
+  [ -n "${SWITCH_PID:-}" ] && kill "$SWITCH_PID" 2>/dev/null
+  [ -n "${ANVIL_PID:-}" ] && kill "$ANVIL_PID" 2>/dev/null
+  return 0
+}
 trap cleanup EXIT INT TERM
+
+# --demo also serves the protocol explainer. Off unless asked for.
+DEMO=()
+EXPLAINER=""
+if [ "${1:-}" = "--demo" ]; then
+  DEMO=(--demo)
+  EXPLAINER="http://127.0.0.1:${DEMO_PORT:-8081}/"
+fi
 
 SWITCH_PORT=${SWITCH_PORT:-8583}
 for p in "$PORT" "$SWITCH_PORT"; do
@@ -116,11 +128,6 @@ cat <<INFO
 
   addresses written to run/deployment.env
 
-  in another terminal:
-    just scenario happy-path
-    just scenario tip-adjust
-    cargo run -q -p terminal-sim -- flood --count 2000
-
 INFO
 
 # The delegate key reaches the switch through the environment and nowhere else.
@@ -128,7 +135,33 @@ export INTERCHANGE_DELEGATE_KEY
 INTERCHANGE_DELEGATE_KEY=$(cast wallet private-key --mnemonic "$MN" --mnemonic-index 1)
 export INTERCHANGE_PAN_SALT=${INTERCHANGE_PAN_SALT:-$(openssl rand -hex 32)}
 
-echo "starting the switch on 127.0.0.1:8583"
+echo "starting the switch on 127.0.0.1:$SWITCH_PORT (first run builds, give it a minute)"
 INTERCHANGE_VAULT="$VAULT" \
   cargo run -q --release -p switch -- \
-    --config config/switch.toml --accounts run/accounts.toml
+    --config config/switch.toml --accounts run/accounts.toml "${DEMO[@]}" &
+SWITCH_PID=$!
+
+# Wait for the socket, not for the log line. The switch logs JSON, which does
+# not read as a ready prompt, and the hint below used to print before any of
+# this had happened. That made the script look finished when it was not, and
+# the obvious next move was to Ctrl-C it and lose the switch.
+while ! lsof -nP -iTCP:"$SWITCH_PORT" -sTCP:LISTEN >/dev/null 2>&1; do
+  kill -0 "$SWITCH_PID" 2>/dev/null || { wait "$SWITCH_PID"; exit 1; }
+  sleep 0.2
+done
+
+cat <<READY
+
+  the switch is up and this terminal is now holding it open.
+  Ctrl-C here stops the switch and anvil together.
+${EXPLAINER:+
+  protocol explainer  $EXPLAINER
+}
+  in ANOTHER terminal:
+    just scenario happy-path
+    just scenario tip-adjust
+    cargo run -q -p terminal-sim -- flood --count 2000
+
+READY
+
+wait "$SWITCH_PID"

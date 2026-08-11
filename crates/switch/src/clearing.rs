@@ -190,6 +190,7 @@ mod tests {
             stan: "000042".into(),
             transmission: "0811120000".into(),
             captured_minor: 0,
+            expiry: 0,
             confirmed: true,
             confirmed_block: Some(100),
             closed: false,

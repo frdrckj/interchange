@@ -158,6 +158,7 @@ fn stages(cr: &mut Criterion) {
                     stan: "000042".into(),
                     transmission: "0811120000".into(),
                     captured_minor: 0,
+                    expiry: 0,
                     confirmed: false,
                     confirmed_block: None,
                     closed: false,

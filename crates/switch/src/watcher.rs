@@ -23,6 +23,18 @@ pub struct BalanceWatcher {
     head: Arc<AtomicU64>,
     accounts: Vec<Address>,
     interval: Duration,
+    demo: Option<VaultReporter>,
+}
+
+/// What the explainer needs to draw the vault, which is more than the watcher
+/// itself keeps: the chain knows balances, the hold book knows what is spoken
+/// for, and the panel wants both side by side.
+#[derive(Clone)]
+pub struct VaultReporter {
+    pub bus: Arc<crate::demo::EventBus>,
+    pub holds: Arc<crate::holds::HoldBook>,
+    /// Display currency exponent. Token units are always six.
+    pub exponent: u8,
 }
 
 impl BalanceWatcher {
@@ -39,7 +51,49 @@ impl BalanceWatcher {
             head,
             accounts,
             interval,
+            demo: None,
         }
+    }
+
+    /// Only ever called under --demo.
+    pub fn reporting_to(mut self, r: VaultReporter) -> Self {
+        self.demo = Some(r);
+        self
+    }
+
+    fn report(&self, block: u64) {
+        let Some(r) = &self.demo else {
+            return;
+        };
+        let to_minor = |v: u128| crate::demo::server::token_to_minor(v, r.exponent);
+        let mut total_held = 0u128;
+        let accounts = self
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let available = self.cache.read(*a).map(|c| c.available).unwrap_or(0);
+                let held = r.holds.reserved_for(*a).total();
+                total_held = total_held.saturating_add(held);
+                crate::demo::events::VaultAccount {
+                    id: format!("acct_{:02}", i + 1),
+                    balance_minor: to_minor(available.saturating_add(held)),
+                    held_minor: to_minor(held),
+                    available_minor: to_minor(available),
+                }
+            })
+            .collect();
+        r.bus.emit(
+            "vault.state",
+            &crate::demo::events::VaultState {
+                block,
+                accounts,
+                // The vault does not expose the recipient's balance through the
+                // client trait, and inventing one would be worse than omitting it.
+                settlement_recipient_minor: "0".into(),
+                total_held_minor: to_minor(total_held),
+            },
+        );
     }
 
     /// Read everything once. Called at start up so the switch is not declining
@@ -53,6 +107,7 @@ impl BalanceWatcher {
                 Err(e) => warn!(account = %a, error = %e, "balance read failed"),
             }
         }
+        self.report(block);
         Ok(block)
     }
 

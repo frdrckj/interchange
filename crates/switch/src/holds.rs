@@ -24,6 +24,9 @@ pub struct Reservation {
     pub stan: String,
     pub transmission: String,
     pub captured_minor: i64,
+    /// Unix seconds. The same value that went into the onchain lock, kept here
+    /// so the hold can be described without recomputing it from a later clock.
+    pub expiry: i64,
     pub confirmed: bool,
     /// The block the confirmation was seen at, if it has been.
     ///
@@ -299,6 +302,15 @@ impl HoldBook {
         out
     }
 
+    /// Every live reservation. The recorder needs this to find the hold it just
+    /// created without having recomputed the authorization id itself.
+    pub fn snapshot(&self) -> Vec<(B256, Reservation)> {
+        self.by_auth
+            .read()
+            .map(|m| m.iter().map(|(k, v)| (*k, v.clone())).collect())
+            .unwrap_or_default()
+    }
+
     pub fn len(&self) -> usize {
         self.by_auth.read().map(|m| m.len()).unwrap_or(0)
     }
@@ -334,6 +346,7 @@ mod tests {
             stan: format!("{:06}", amount % 1_000_000),
             transmission: "0811120000".into(),
             captured_minor: 0,
+            expiry: 0,
             confirmed: false,
             confirmed_block: None,
             closed: false,

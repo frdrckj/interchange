@@ -22,6 +22,15 @@ enum Cmd {
         #[arg(long, default_value_t = 2000)]
         count: usize,
     },
+    /// Record a scenario off a private switch and write it as an explainer
+    /// fixture. Ignores --target: the recorder runs its own switch so it can
+    /// fail a lock and move the clock, neither of which a socket can ask for.
+    Record {
+        /// One name, or every fixture if omitted.
+        name: Option<String>,
+        #[arg(long, default_value = "web/fixtures")]
+        out: std::path::PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -43,6 +52,17 @@ async fn main() -> Result<()> {
         }
         Cmd::Flood { count } => {
             terminal_sim::scenarios::flood::run(args.target, count).await?;
+            Ok(())
+        }
+        Cmd::Record { name, out } => {
+            match name {
+                Some(n) => {
+                    let f = terminal_sim::record::record(&n).await?;
+                    terminal_sim::record::check(&f)?;
+                    terminal_sim::record::write(&out, &f)?;
+                }
+                None => terminal_sim::record::record_all(&out).await?,
+            }
             Ok(())
         }
         Cmd::Scenario { name } => {

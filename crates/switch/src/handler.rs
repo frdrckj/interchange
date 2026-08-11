@@ -96,6 +96,9 @@ pub struct Context {
     /// Settlement runs off the authorization path through this. None means the
     /// caller settles inline, which is what the tests want.
     pub settle_tx: Option<tokio::sync::mpsc::Sender<crate::settle::SettleJob>>,
+    /// The explainer's event stream. None unless the switch was started with
+    /// --demo, and when it is None nothing is emitted and nothing is traced.
+    pub demo: Option<Arc<crate::demo::EventBus>>,
 }
 
 impl std::fmt::Debug for Context {
@@ -173,6 +176,15 @@ impl Outcome {
 /// Turn a request into its response, or None when the message does not call for
 /// one. Pure with respect to the network: the caller writes the bytes.
 pub fn dispatch(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
+    ctx.emit_iso(request, "rx");
+    let outcome = dispatch_inner(ctx, request)?;
+    if let Some(r) = &outcome.response {
+        ctx.emit_iso(r, "tx");
+    }
+    Ok(outcome)
+}
+
+fn dispatch_inner(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
     match request.mti() {
         Mti::NETWORK_REQUEST => Ok(Outcome::reply(network_response(ctx, request)?)),
         Mti::AUTH_REQUEST => authorize(ctx, request),
@@ -261,9 +273,34 @@ fn authorize(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
     };
 
     let head = ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed);
-    let decision = auth::decide(&policy, &parsed, &view, ctx.clock.now(), head, || {
-        ctx.auth_codes.next()
-    });
+    let started = std::time::Instant::now();
+    // The sink is None outside demo mode, so this costs one branch.
+    let mut checks = ctx.demo.as_ref().map(|_| Vec::new());
+    let decision = auth::decide_explained(
+        &policy,
+        &parsed,
+        &view,
+        ctx.clock.now(),
+        head,
+        || ctx.auth_codes.next(),
+        checks.as_mut(),
+    );
+    let decision_us = started.elapsed().as_micros() as u64;
+
+    if ctx.demo.is_some() {
+        emit_decision(
+            ctx,
+            &parsed,
+            address,
+            &decision,
+            checks.unwrap_or_default(),
+            decision_us,
+            head,
+            view.cached
+                .map(|c| head.saturating_sub(c.block))
+                .unwrap_or(0),
+        );
+    }
 
     let approval = match decision {
         Decision::Decline(code) => {
@@ -290,6 +327,7 @@ fn authorize(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
         stan: parsed.stan.clone(),
         transmission: parsed.transmission.clone(),
         captured_minor: 0,
+        expiry: approval.expiry_unix as i64,
         confirmed: false,
         confirmed_block: None,
         closed: false,
@@ -349,6 +387,66 @@ pub fn reject(
     Ok(m)
 }
 
+/// Put the decision, and the reasoning behind it, on the explainer's stream.
+#[allow(clippy::too_many_arguments)]
+fn emit_decision(
+    ctx: &Context,
+    parsed: &auth::ParsedAuth,
+    address: Address,
+    decision: &Decision,
+    checks: Vec<auth::CheckRecord>,
+    decision_us: u64,
+    _head: u64,
+    cache_age: u64,
+) {
+    let code = decision.code();
+    let (outcome, auth_code, auth_id) = match decision {
+        Decision::Approve(a) => (
+            "approve",
+            Some(a.auth_code.clone()),
+            format!("{:#x}", a.auth_id),
+        ),
+        Decision::Decline(_) => (
+            "decline",
+            None,
+            format!(
+                "{:#x}",
+                chain::auth_id(&parsed.rrn, &parsed.stan, &ctx.acquirer_id)
+            ),
+        ),
+    };
+
+    let exponent = ctx.currencies.exponent(parsed.currency).unwrap_or(2);
+    ctx.emit(
+        "auth.decision",
+        &crate::demo::events::AuthDecision {
+            auth_id,
+            rrn: parsed.rrn.clone(),
+            stan: parsed.stan.clone(),
+            account_id: format!("{address:#x}"),
+            outcome: outcome.into(),
+            response_code: code.as_de39().into(),
+            response_label: crate::demo::wire::response_label(code.as_de39()).into(),
+            auth_code,
+            amount_minor: parsed.amount_minor.to_string(),
+            currency: parsed.currency,
+            currency_exponent: exponent,
+            mcc: parsed.mcc,
+            mcc_label: crate::demo::wire::mcc_label(parsed.mcc).into(),
+            decision_us,
+            balance_cache_age_blocks: cache_age,
+            checks: checks
+                .into_iter()
+                .map(|c| crate::demo::events::Check {
+                    name: c.name.to_string(),
+                    passed: c.passed,
+                    detail: c.detail,
+                })
+                .collect(),
+        },
+    );
+}
+
 /// Echo a field back if the request carried it. Absent fields stay absent rather
 /// than becoming empty strings, which would change the bitmap.
 fn copy(from: &Message, to: &mut Message, de: u8) -> Result<(), CodecError> {
@@ -387,6 +485,7 @@ impl Context {
             exposure: Arc::new(crate::exposure::ExposureBook::new()),
             retry: crate::settle::RetryPolicy::default(),
             settle_tx: None,
+            demo: None,
         }
     }
 
@@ -418,6 +517,34 @@ impl Context {
     pub fn with_retry(mut self, r: crate::settle::RetryPolicy) -> Self {
         self.retry = r;
         self
+    }
+
+    pub fn with_demo(mut self, bus: Arc<crate::demo::EventBus>) -> Self {
+        self.demo = Some(bus);
+        self
+    }
+
+    /// Describe a message on the explainer's stream. Costs nothing outside demo
+    /// mode: the trace is only built when somebody is listening.
+    pub fn emit_iso(&self, m: &Message, direction: &str) {
+        let Some(bus) = &self.demo else { return };
+        match crate::demo::wire::describe(m, &self.spec, &self.currencies, direction) {
+            Ok(payload) => bus.emit(
+                if direction == "rx" {
+                    "iso.rx"
+                } else {
+                    "iso.tx"
+                },
+                &payload,
+            ),
+            Err(e) => tracing::warn!(error = %e, "could not describe a message for the explainer"),
+        }
+    }
+
+    pub fn emit<T: serde::Serialize>(&self, kind: &str, payload: &T) {
+        if let Some(bus) = &self.demo {
+            bus.emit(kind, payload);
+        }
     }
 
     pub fn with_settle_queue(

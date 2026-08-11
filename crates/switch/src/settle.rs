@@ -25,7 +25,10 @@ impl Default for RetryPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettleOutcome {
     /// The lock landed. The reservation is real now.
-    Confirmed { attempts: u32 },
+    Confirmed {
+        attempts: u32,
+        tx: alloy::primitives::B256,
+    },
     /// It will never land. The acquirer has an approval we cannot back.
     Exposed { reason: String, attempts: u32 },
 }
@@ -67,7 +70,10 @@ pub async fn submit_lock(
         {
             Ok(tx) => {
                 info!(%rrn, tx = %tx, attempt, "lock confirmed");
-                return SettleOutcome::Confirmed { attempts: attempt };
+                return SettleOutcome::Confirmed {
+                    attempts: attempt,
+                    tx,
+                };
             }
             Err(e @ TxFailure::Reverted(_)) => {
                 // The contract said no and will say no again. Retrying would
@@ -129,6 +135,114 @@ pub async fn settlement_worker(
     }
 }
 
+// --------------------------------------------------------------- demo stream
+//
+// Every one of these is a no-op unless the switch was started with --demo. The
+// numbers they carry are measured, not modelled: a latency the page invents is
+// worse than no page at all.
+
+/// What the explainer should be told about a hold, read from the book rather
+/// than from whatever the caller happens to be holding.
+fn emit_hold(ctx: &Context, auth_id: alloy::primitives::B256, status: &str) {
+    if ctx.demo.is_none() {
+        return;
+    }
+    let Some(r) = ctx.holds.get(auth_id) else {
+        return;
+    };
+    let tol = ctx.mcc.tolerance_bps(r.mcc);
+    let max = r
+        .amount_minor
+        .saturating_mul(10_000i64.saturating_add(tol as i64))
+        / 10_000;
+    ctx.emit(
+        "hold.state",
+        &crate::demo::events::HoldState {
+            auth_id: format!("{auth_id:#x}"),
+            status: status.into(),
+            amount_minor: r.amount_minor.to_string(),
+            captured_total_minor: r.captured_minor.to_string(),
+            expiry: r.expiry,
+            mcc: r.mcc,
+            tolerance_bps: tol,
+            max_capturable_minor: max.to_string(),
+        },
+    );
+}
+
+fn emit_submitted(
+    ctx: &Context,
+    auth_id: alloy::primitives::B256,
+    call: &str,
+    args: serde_json::Value,
+) {
+    ctx.emit(
+        "chain.submitted",
+        &crate::demo::events::ChainSubmitted {
+            auth_id: format!("{auth_id:#x}"),
+            call: call.into(),
+            // The client hands back a hash only once the receipt is in, so
+            // there is nothing honest to put here yet.
+            tx_hash: None,
+            nonce: None,
+            args,
+        },
+    );
+}
+
+fn emit_confirmed(
+    ctx: &Context,
+    auth_id: alloy::primitives::B256,
+    call: &str,
+    tx: alloy::primitives::B256,
+    block: u64,
+    latency_ms: u64,
+) {
+    ctx.emit(
+        "chain.confirmed",
+        &crate::demo::events::ChainConfirmed {
+            auth_id: format!("{auth_id:#x}"),
+            call: call.into(),
+            tx_hash: format!("{tx:#x}"),
+            block,
+            // The trait returns a hash, not a receipt. Reporting a made up
+            // number here would be the one lie this page cannot afford.
+            gas_used: None,
+            latency_ms,
+            logs: Vec::new(),
+        },
+    );
+}
+
+fn emit_failed(
+    ctx: &Context,
+    auth_id: alloy::primitives::B256,
+    call: &str,
+    reason: &str,
+    retryable: bool,
+    attempt: u32,
+    max_attempts: u32,
+) {
+    ctx.emit(
+        "chain.failed",
+        &crate::demo::events::ChainFailed {
+            auth_id: format!("{auth_id:#x}"),
+            call: call.into(),
+            tx_hash: None,
+            reason: if retryable {
+                "rpc_error".into()
+            } else {
+                "reverted".into()
+            },
+            revert_data: None,
+            revert_label: Some(reason.to_string()),
+            retryable,
+            attempt,
+            max_attempts,
+        },
+    );
+}
+
 /// Run the chain half of an approval or a presentment, and record what happened.
 pub async fn settle(ctx: &Context, job: AfterResponse, out: &Outbound) {
     match job {
@@ -142,14 +256,30 @@ pub async fn settle(ctx: &Context, job: AfterResponse, out: &Outbound) {
             let Some(chain) = ctx.chain.as_ref() else {
                 return;
             };
+            emit_submitted(ctx, auth_id, "release", serde_json::json!({}));
+            let started = std::time::Instant::now();
             match chain.release(auth_id).await {
-                Ok(tx) => info!(%rrn, tx = %tx, "hold released onchain"),
-                Err(e) => warn!(
-                    %rrn,
-                    auth_id = %auth_id,
-                    error = %e,
-                    "release did not land, the hold will expire instead"
-                ),
+                Ok(tx) => {
+                    info!(%rrn, tx = %tx, "hold released onchain");
+                    emit_confirmed(
+                        ctx,
+                        auth_id,
+                        "release",
+                        tx,
+                        ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed),
+                        started.elapsed().as_millis() as u64,
+                    );
+                    emit_hold(ctx, auth_id, "released");
+                }
+                Err(e) => {
+                    warn!(
+                        %rrn,
+                        auth_id = %auth_id,
+                        error = %e,
+                        "release did not land, the hold will expire instead"
+                    );
+                    emit_failed(ctx, auth_id, "release", e.reason(), e.retryable(), 1, 1);
+                }
             }
         }
     }
@@ -179,14 +309,31 @@ async fn settle_capture(ctx: &Context, job: AfterResponse) {
         return;
     };
 
+    emit_submitted(
+        ctx,
+        auth_id,
+        "capture",
+        serde_json::json!({"amount_token": amount_token.to_string(), "closes": closes}),
+    );
+    let started = std::time::Instant::now();
+
     let mut backoff = ctx.retry.initial_backoff;
     for attempt in 1..=ctx.retry.attempts {
         match chain.capture(auth_id, amount_token).await {
             Ok(tx) => {
                 info!(%rrn, tx = %tx, amount_minor, closes, attempt, "capture settled");
+                emit_confirmed(
+                    ctx,
+                    auth_id,
+                    "capture",
+                    tx,
+                    ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed),
+                    started.elapsed().as_millis() as u64,
+                );
                 if closes {
                     ctx.holds.close(auth_id);
                 }
+                emit_hold(ctx, auth_id, if closes { "captured" } else { "active" });
                 return;
             }
             Err(e) if !e.retryable() || attempt == ctx.retry.attempts => {
@@ -200,6 +347,15 @@ async fn settle_capture(ctx: &Context, job: AfterResponse) {
                     attempt,
                     error = %e,
                     "CAPTURE FAILED: clearing accepted but nothing settled onchain"
+                );
+                emit_failed(
+                    ctx,
+                    auth_id,
+                    "capture",
+                    e.reason(),
+                    e.retryable(),
+                    attempt,
+                    ctx.retry.attempts,
                 );
                 // Undo the in memory bookkeeping so a later presentment for the
                 // same clearing is not rejected as already settled.
@@ -246,8 +402,20 @@ async fn settle_lock(ctx: &Context, job: AfterResponse, out: &Outbound) {
         return;
     };
 
+    emit_submitted(
+        ctx,
+        auth_id,
+        "lock",
+        serde_json::json!({
+            "account": format!("{:#x}", ctx.holds.get(auth_id).map(|r| r.account).unwrap_or_default()),
+            "amount_token": amount_token.to_string(),
+            "mcc": ctx.holds.get(auth_id).map(|r| r.mcc).unwrap_or(0),
+        }),
+    );
+    let started = std::time::Instant::now();
+
     match submit_lock(chain.as_ref(), ctx.retry, &job).await {
-        SettleOutcome::Confirmed { .. } => {
+        SettleOutcome::Confirmed { tx, .. } => {
             // The block matters: it is how the authorization path knows whether
             // the balance cache has caught up with this lock yet.
             let at = chain
@@ -255,11 +423,48 @@ async fn settle_lock(ctx: &Context, job: AfterResponse, out: &Outbound) {
                 .await
                 .unwrap_or_else(|_| ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed));
             ctx.holds.confirm(auth_id, at);
+            emit_confirmed(
+                ctx,
+                auth_id,
+                "lock",
+                tx,
+                at,
+                started.elapsed().as_millis() as u64,
+            );
+            emit_hold(ctx, auth_id, "active");
         }
         SettleOutcome::Exposed { reason, attempts } => {
             // Spec section 5.3. The acquirer holds an approval nothing backs.
             ctx.exposure
                 .record(auth_id, amount_token, &rrn, &stan, &reason);
+            emit_failed(
+                ctx,
+                auth_id,
+                "lock",
+                &reason,
+                false,
+                attempts,
+                ctx.retry.attempts,
+            );
+            emit_hold(ctx, auth_id, "exposed");
+            if ctx.demo.is_some() {
+                let exp = ctx.currencies.exponent(currency).unwrap_or(2);
+                ctx.emit(
+                    "exposure.raised",
+                    &crate::demo::events::ExposureRaised {
+                        auth_id: format!("{auth_id:#x}"),
+                        amount_minor: amount_minor.to_string(),
+                        currency,
+                        currency_exponent: exp,
+                        cause: reason.clone(),
+                        reversal_mti: "0420".into(),
+                        net_exposure_minor: crate::demo::server::token_to_minor(
+                            ctx.exposure.total() as u128,
+                            exp,
+                        ),
+                    },
+                );
+            }
             // The reservation was speculative and the speculation lost, so the
             // room goes back. The exposure is tracked separately, because it is
             // not a reservation, it is a loss.
@@ -347,10 +552,10 @@ mod tests {
     async fn a_clean_lock_confirms_first_time() {
         let c = MockChainClient::new().with_balance(Address::repeat_byte(0x44), 1_000_000);
         let id = auth_id("622307000042", "000042", "12345678901");
-        assert_eq!(
+        assert!(matches!(
             submit_lock(&c, fast(), &job(id, 500)).await,
-            SettleOutcome::Confirmed { attempts: 1 }
-        );
+            SettleOutcome::Confirmed { attempts: 1, .. }
+        ));
     }
 
     #[tokio::test]
@@ -377,10 +582,10 @@ mod tests {
         let id = auth_id("622307000042", "000042", "12345678901");
         c.fail_lock(id, Fault::TransientTimes(2));
 
-        assert_eq!(
+        assert!(matches!(
             submit_lock(&c, fast(), &job(id, 500)).await,
-            SettleOutcome::Confirmed { attempts: 3 }
-        );
+            SettleOutcome::Confirmed { attempts: 3, .. }
+        ));
     }
 
     #[tokio::test]

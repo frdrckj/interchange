@@ -10,8 +10,9 @@ hooks:
     @echo "pre-commit hook installed"
 
 # Start Anvil, deploy the vault, run the switch against it.
-dev:
-    ./scripts/dev.sh
+# `just dev --demo` also serves the protocol explainer. Read what that does first.
+dev *args:
+    ./scripts/dev.sh {{args}}
 
 # Everything CI runs, minus the fuzzer.
 test:
@@ -50,6 +51,19 @@ demo:
 # Same, recorded. Needs asciinema.
 demo-record:
     asciinema rec docs/demo.cast --overwrite --command ./scripts/demo.sh
+
+# Record one explainer fixture off a private switch.
+record name:
+    cargo run -q -p terminal-sim -- record {{name}}
+
+# Regenerate every fixture the explainer ships with.
+record-all:
+    cargo run -q -p terminal-sim -- record
+
+# Serve the explainer without a switch. Replay mode, which is all a reader needs.
+explainer:
+    @echo "http://127.0.0.1:8081/explainer.html"
+    cd web && python3 -m http.server 8081
 
 # Fails if anything internal or key-shaped is tracked.
 guard:

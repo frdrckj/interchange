@@ -10,6 +10,7 @@ pub mod cache;
 pub mod clearing;
 pub mod clock;
 pub mod config;
+pub mod demo;
 pub mod exposure;
 pub mod frame;
 pub mod handler;

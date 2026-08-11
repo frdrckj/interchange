@@ -53,6 +53,7 @@ time, finality and congestion, and they are in the latency document.
     crates/recon         three-way diff across ledger, clearing file, chain
     crates/terminal-sim  traffic generator, including the ugly scenarios
     contracts/           SettlementVault and its invariant suite
+    web/                 the protocol explainer and its recorded sessions
     docs/                domain primer, latency budget, failure modes, threat model
 
 ## Quickstart
@@ -99,6 +100,57 @@ The last thing it prints is worth checking by hand: the vault's `totalSettledOut
 and the merchant's token balance are the same number, which is invariant I2
 holding on a live chain rather than in a test.
 
+## The protocol explainer
+
+![The explainer replaying the chain-fail session: a 0100 authorization request
+broken down byte by byte on the left, the vault and the approved decision on the
+right, and a timeline along the bottom showing the 0110 approval leaving before
+the lock that then reverted.](docs/explainer.png)
+
+`web/explainer.html` is a protocol explainer: one page, no build step, no
+dependencies. It shows the two things prose is bad at.
+
+The first is the wire format. Every byte of a real ISO 8583 message is drawn in
+a hex grid with each field located in it, so hovering DE 4 lights up the twelve
+bytes that carry the amount and the bitmap expands into the list of data
+elements its bits claim.
+
+The second is the timing. The timeline puts the `0110` approval on the wire
+before the `lock()` is submitted, and in the `chain-fail` recording it then
+shows the lock reverting. The approval is already gone. That is the whole
+problem in one line, and it is the scenario the page opens on.
+
+Open the file. It plays a recorded session with nothing else running:
+
+```
+open web/explainer.html
+```
+
+or serve it, which is the same page in the same mode:
+
+```
+just explainer
+```
+
+The six recordings are real. `just record-all` runs each scenario against a
+switch over a real socket and writes down what the switch emitted; nothing in
+`web/fixtures/` is hand written, and a test re-records them all and fails if
+they no longer match what the code does.
+
+### Demo mode
+
+The page can also watch a live switch:
+
+```
+just dev --demo
+```
+
+**`--demo` publishes the switch's internal state, including decoded card
+traffic, and accepts control commands over HTTP with no authentication.** It is
+for reading the protocol against Anvil and nothing else. Without the flag no
+HTTP listener is bound, no events are produced, and the trace decoder is never
+called.
+
 ## Commands
 
 | | |
@@ -111,6 +163,8 @@ holding on a live chain rather than in a test.
 | `just fuzz [secs]` | the codec fuzzer, one hour by default |
 | `just recon` | three-way reconciliation report |
 | `just demo` | the whole path against a running switch, recordable |
+| `just explainer` | serve the protocol explainer, replay mode |
+| `just record-all` | re-record every explainer fixture |
 | `just guard` | check nothing internal is tracked |
 
 ## Where to start reading

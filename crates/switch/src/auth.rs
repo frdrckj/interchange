@@ -86,6 +86,33 @@ impl Decision {
     }
 }
 
+/// One risk check and how it went, recorded as the decision makes it.
+///
+/// Section 4.3 requires that a decline has exactly one failed check and that it
+/// is the one that produced the response code. Recording them from inside the
+/// decision rather than reconstructing them afterwards is what makes that true
+/// by construction instead of by careful maintenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRecord {
+    pub name: &'static str,
+    pub passed: bool,
+    pub detail: Option<String>,
+}
+
+/// Collects checks when the explainer is listening, and is None otherwise so the
+/// authorization path allocates nothing.
+pub type Checks<'a> = Option<&'a mut Vec<CheckRecord>>;
+
+fn note(sink: &mut Checks<'_>, name: &'static str, passed: bool, detail: Option<String>) {
+    if let Some(v) = sink.as_deref_mut() {
+        v.push(CheckRecord {
+            name,
+            passed,
+            detail,
+        });
+    }
+}
+
 /// Everything the decision reads, gathered so the function below can stay pure.
 pub struct AuthPolicy<'a> {
     pub currencies: &'a Currencies,
@@ -176,34 +203,154 @@ pub fn decide(
     chain_head: u64,
     auth_code: impl FnOnce() -> String,
 ) -> Decision {
+    decide_explained(p, auth, account, now, chain_head, auth_code, None)
+}
+
+/// The decision, optionally recording every check it made.
+///
+/// `checks` is None on the authorization path, where it costs one branch and no
+/// allocation. The explainer passes a sink and gets the risk engine's reasoning
+/// out of the same code that made the call.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_explained(
+    p: &AuthPolicy<'_>,
+    auth: &ParsedAuth,
+    account: &AccountView,
+    now: DateTime<Utc>,
+    chain_head: u64,
+    auth_code: impl FnOnce() -> String,
+    mut checks: Checks<'_>,
+) -> Decision {
     if !auth.expiry_yymm.is_empty() && card_expired(&auth.expiry_yymm, now) {
+        note(
+            &mut checks,
+            "card_expiry",
+            false,
+            Some(format!("expired {}", auth.expiry_yymm)),
+        );
         return Decision::Decline(ResponseCode::ExpiredCard);
     }
+    note(
+        &mut checks,
+        "card_expiry",
+        true,
+        if auth.expiry_yymm.is_empty() {
+            None
+        } else {
+            Some(format!("expires {}", auth.expiry_yymm))
+        },
+    );
+
+    if p.limits.blocks(auth.mcc) {
+        note(
+            &mut checks,
+            "mcc_allowed",
+            false,
+            Some(format!("{} is blocked", auth.mcc)),
+        );
+        return Decision::Decline(ResponseCode::NotPermitted);
+    }
+    note(&mut checks, "mcc_allowed", true, None);
+
+    if account.activity.count_in_window >= p.limits.velocity_count {
+        note(
+            &mut checks,
+            "velocity",
+            false,
+            Some(format!(
+                "{} of {} in window",
+                account.activity.count_in_window, p.limits.velocity_count
+            )),
+        );
+        return Decision::Decline(ResponseCode::NotPermitted);
+    }
+    note(
+        &mut checks,
+        "velocity",
+        true,
+        Some(format!(
+            "{} of {} in window",
+            account.activity.count_in_window, p.limits.velocity_count
+        )),
+    );
 
     if let Some(code) = p
         .limits
         .check(auth.mcc, auth.amount_minor, account.activity)
     {
+        note(
+            &mut checks,
+            "daily_limit",
+            false,
+            Some(format!(
+                "spent {} of {}",
+                account.activity.spend_today_minor, p.limits.daily_amount_minor
+            )),
+        );
         return Decision::Decline(code);
     }
+    note(
+        &mut checks,
+        "daily_limit",
+        true,
+        Some(format!(
+            "spent {} of {}",
+            account.activity.spend_today_minor, p.limits.daily_amount_minor
+        )),
+    );
 
     // An unknown currency cannot be converted, and converting it wrongly is worse
     // than declining it.
     let Some(amount_token) = amount_in_token_units(p.currencies, auth) else {
+        note(
+            &mut checks,
+            "currency_known",
+            false,
+            Some(format!("{} is not in the table", auth.currency)),
+        );
         return Decision::Decline(ResponseCode::InvalidTransaction);
     };
+    note(&mut checks, "currency_known", true, None);
 
     let reserved = account.active_holds.saturating_add(account.inflight_locks);
+    let staleness = account
+        .cached
+        .map(|c| chain_head.saturating_sub(c.block))
+        .unwrap_or(0);
 
     match p.cache.evaluate(account.cached, chain_head) {
         // Nothing to authorize against. Not the same as a zero balance, so not 51.
-        Staleness::Unknown | Staleness::TooOld { .. } => {
-            return Decision::Decline(ResponseCode::Inoperative)
+        Staleness::Unknown => {
+            note(
+                &mut checks,
+                "cache_freshness",
+                false,
+                Some("no cached balance for this account".into()),
+            );
+            return Decision::Decline(ResponseCode::Inoperative);
+        }
+        Staleness::TooOld { blocks } => {
+            note(
+                &mut checks,
+                "cache_freshness",
+                false,
+                Some(format!(
+                    "{blocks} blocks stale, limit {}",
+                    p.cache.max_staleness_blocks
+                )),
+            );
+            return Decision::Decline(ResponseCode::Inoperative);
         }
         Staleness::Usable { raw, usable } => {
             let free_raw = raw.saturating_sub(reserved);
             if amount_token > free_raw {
                 // Genuinely not enough money, on any reading of the cache.
+                note(
+                    &mut checks,
+                    "sufficient_funds",
+                    false,
+                    Some(format!("available {free_raw} < {amount_token}")),
+                );
                 return Decision::Decline(ResponseCode::InsufficientFunds);
             }
             let free_usable = usable.saturating_sub(reserved);
@@ -211,8 +358,31 @@ pub fn decide(
                 // The funds appear to be there but the view is old enough that we
                 // will not bet this much on it. Telling the cardholder they have
                 // insufficient funds would be a lie, so this is 91.
+                note(
+                    &mut checks,
+                    "cache_freshness",
+                    false,
+                    Some(format!(
+                        "{staleness} blocks stale, usable {free_usable} < {amount_token}"
+                    )),
+                );
                 return Decision::Decline(ResponseCode::Inoperative);
             }
+            note(
+                &mut checks,
+                "sufficient_funds",
+                true,
+                Some(format!("available {free_raw} >= {amount_token}")),
+            );
+            note(
+                &mut checks,
+                "cache_freshness",
+                true,
+                Some(format!(
+                    "{staleness} blocks stale, limit {}",
+                    p.cache.max_staleness_blocks
+                )),
+            );
         }
     }
 

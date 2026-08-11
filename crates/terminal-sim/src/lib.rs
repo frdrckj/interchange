@@ -6,6 +6,7 @@ pub mod clearing_file;
 pub mod client;
 pub mod pans;
 pub mod paths;
+pub mod record;
 pub mod scenarios;
 
 pub use client::Terminal;

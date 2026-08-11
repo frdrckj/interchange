@@ -25,6 +25,10 @@ pub enum Fault {
 pub struct MockChainClient {
     balances: Mutex<HashMap<Address, u128>>,
     faults: Mutex<HashMap<B256, Fault>>,
+    /// Applies to whichever authorization locks next, whatever its id turns out
+    /// to be. The demo control cannot know the id in advance: it is derived from
+    /// an RRN the terminal has not generated yet.
+    next_fault: Mutex<Option<Fault>>,
     /// Every lock, capture and release that actually landed, in order.
     pub calls: Mutex<Vec<Call>>,
     block: AtomicU64,
@@ -66,6 +70,13 @@ impl MockChainClient {
     pub fn set_balance(&self, account: Address, amount: u128) {
         if let Ok(mut b) = self.balances.lock() {
             b.insert(account, amount);
+        }
+    }
+
+    /// Arrange for the next lock, whichever it is, to fail.
+    pub fn fail_next_lock(&self, fault: Fault) {
+        if let Ok(mut f) = self.next_fault.lock() {
+            *f = Some(fault);
         }
     }
 
@@ -136,6 +147,12 @@ impl ChainClient for MockChainClient {
         if let Some(f) = self.take_fault(auth_id) {
             return Err(f);
         }
+        if let Some(f) = self.next_fault.lock().ok().and_then(|mut f| f.take()) {
+            return Err(match f {
+                Fault::Revert(r) => TxFailure::Reverted(r),
+                Fault::TransientTimes(_) => TxFailure::Transient("injected".into()),
+            });
+        }
         // Mirror the contract: a lock beyond what is available does not land.
         let free = self
             .balances
@@ -165,6 +182,12 @@ impl ChainClient for MockChainClient {
         if let Some(f) = self.take_fault(auth_id) {
             return Err(f);
         }
+        if let Some(f) = self.next_fault.lock().ok().and_then(|mut f| f.take()) {
+            return Err(match f {
+                Fault::Revert(r) => TxFailure::Reverted(r),
+                Fault::TransientTimes(_) => TxFailure::Transient("injected".into()),
+            });
+        }
         Ok(self.record(Call::Capture { auth_id, amount }))
     }
 
@@ -172,6 +195,12 @@ impl ChainClient for MockChainClient {
         self.submissions.fetch_add(1, Ordering::SeqCst);
         if let Some(f) = self.take_fault(auth_id) {
             return Err(f);
+        }
+        if let Some(f) = self.next_fault.lock().ok().and_then(|mut f| f.take()) {
+            return Err(match f {
+                Fault::Revert(r) => TxFailure::Reverted(r),
+                Fault::TransientTimes(_) => TxFailure::Transient("injected".into()),
+            });
         }
         Ok(self.record(Call::Release { auth_id }))
     }
