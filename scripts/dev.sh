@@ -17,6 +17,10 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # --demo also serves the protocol explainer. Off unless asked for.
+#
+# Expanded below as ${DEMO[@]+"${DEMO[@]}"} rather than "${DEMO[@]}": macOS
+# ships bash 3.2, where an empty array under `set -u` counts as unbound and
+# aborts the script.
 DEMO=()
 EXPLAINER=""
 if [ "${1:-}" = "--demo" ]; then
@@ -138,7 +142,7 @@ export INTERCHANGE_PAN_SALT=${INTERCHANGE_PAN_SALT:-$(openssl rand -hex 32)}
 echo "starting the switch on 127.0.0.1:$SWITCH_PORT (first run builds, give it a minute)"
 INTERCHANGE_VAULT="$VAULT" \
   cargo run -q --release -p switch -- \
-    --config config/switch.toml --accounts run/accounts.toml "${DEMO[@]}" &
+    --config config/switch.toml --accounts run/accounts.toml ${DEMO[@]+"${DEMO[@]}"} &
 SWITCH_PID=$!
 
 # Wait for the socket, not for the log line. The switch logs JSON, which does
