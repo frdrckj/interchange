@@ -19,6 +19,10 @@ pub struct Reservation {
     pub currency: u16,
     pub mcc: u16,
     pub rrn: String,
+    /// DE 11 and DE 7 of the authorization. A reversal identifies its original
+    /// through DE 90, which carries these rather than the RRN.
+    pub stan: String,
+    pub transmission: String,
     pub captured_minor: i64,
     pub confirmed: bool,
     pub closed: bool,
@@ -46,6 +50,9 @@ pub struct HoldBook {
     by_auth: RwLock<HashMap<B256, Reservation>>,
     /// RRN to authorization. Clearing matches on this.
     by_rrn: RwLock<HashMap<String, B256>>,
+    /// (STAN, transmission) to authorization. Reversals match on this, because
+    /// DE 90 carries those two and not the RRN.
+    by_original: RwLock<HashMap<(String, String), B256>>,
     /// Authorizations this process has already answered.
     ///
     /// Kept apart from the reservations on purpose. A reservation is released
@@ -61,6 +68,7 @@ impl Default for HoldBook {
         HoldBook {
             by_auth: RwLock::new(HashMap::new()),
             by_rrn: RwLock::new(HashMap::new()),
+            by_original: RwLock::new(HashMap::new()),
             seen: RwLock::new(SeenSet::with_capacity(DEFAULT_SEEN_CAPACITY)),
         }
     }
@@ -138,9 +146,13 @@ impl HoldBook {
             return false;
         }
         let rrn = reservation.rrn.clone();
+        let original_key = (reservation.stan.clone(), reservation.transmission.clone());
         match self.by_auth.write() {
             Ok(mut m) => {
                 m.insert(auth_id, reservation);
+                if let Ok(mut idx) = self.by_original.write() {
+                    idx.entry(original_key.clone()).or_insert(auth_id);
+                }
                 if let Ok(mut idx) = self.by_rrn.write() {
                     // A duplicate RRN across two authorizations is a break the
                     // reconciler reports. Keeping the first means clearing settles
@@ -157,6 +169,17 @@ impl HoldBook {
     /// The authorization a presentment refers to, matched on RRN.
     pub fn find_by_rrn(&self, rrn: &str) -> Option<(B256, Reservation)> {
         let id = *self.by_rrn.read().ok()?.get(rrn)?;
+        let r = self.by_auth.read().ok()?.get(&id)?.clone();
+        Some((id, r))
+    }
+
+    /// The authorization a reversal points at, matched through DE 90.
+    pub fn find_by_original(
+        &self,
+        original: &iso8583::OriginalDataElements,
+    ) -> Option<(B256, Reservation)> {
+        let key = (original.stan.clone(), original.transmission.clone());
+        let id = *self.by_original.read().ok()?.get(&key)?;
         let r = self.by_auth.read().ok()?.get(&id)?.clone();
         Some((id, r))
     }
@@ -195,6 +218,7 @@ impl HoldBook {
         HoldBook {
             by_auth: RwLock::new(HashMap::new()),
             by_rrn: RwLock::new(HashMap::new()),
+            by_original: RwLock::new(HashMap::new()),
             seen: RwLock::new(SeenSet::with_capacity(capacity)),
         }
     }
@@ -277,6 +301,8 @@ mod tests {
             currency: 840,
             mcc: 5812,
             rrn: format!("RRN{amount:09}"),
+            stan: format!("{:06}", amount % 1_000_000),
+            transmission: "0811120000".into(),
             captured_minor: 0,
             confirmed: false,
             closed: false,

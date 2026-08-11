@@ -42,6 +42,8 @@ pub struct ParsedAuth {
     pub mcc: u16,
     pub stan: String,
     pub rrn: String,
+    /// DE 7. A reversal points back at the authorization through this.
+    pub transmission: String,
     pub expiry_yymm: String,
     pub kind: TransactionType,
 }
@@ -136,6 +138,12 @@ pub fn parse(msg: &Message) -> Result<ParsedAuth, ResponseCode> {
         .text(37)
         .ok_or(ResponseCode::InvalidTransaction)?
         .to_string();
+    // DE 7. A reversal points back at this authorization through DE 90, which
+    // carries the transmission time rather than the RRN.
+    let transmission = msg
+        .text(7)
+        .ok_or(ResponseCode::InvalidTransaction)?
+        .to_string();
 
     let expiry_yymm = msg.text(14).unwrap_or_default().to_string();
     if !expiry_yymm.is_empty() && !expiry_is_wellformed(&expiry_yymm) {
@@ -149,6 +157,7 @@ pub fn parse(msg: &Message) -> Result<ParsedAuth, ResponseCode> {
         mcc,
         stan,
         rrn,
+        transmission,
         expiry_yymm,
         kind,
     })
@@ -258,6 +267,7 @@ mod tests {
         m.set(2, FieldValue::text("4111111111111111")).unwrap();
         m.set(3, FieldValue::text("000000")).unwrap();
         m.set(4, FieldValue::text(amount)).unwrap();
+        m.set(7, FieldValue::text("0811120000")).unwrap();
         m.set(11, FieldValue::text("000042")).unwrap();
         m.set(14, FieldValue::text("3012")).unwrap();
         m.set(18, FieldValue::text("5812")).unwrap();
@@ -624,7 +634,7 @@ mod tests {
     #[test]
     fn a_missing_mandatory_field_declines_rather_than_defaulting() {
         let ctx = Ctx::new();
-        for de in [3u8, 4, 11, 37, 49] {
+        for de in [3u8, 4, 7, 11, 37, 49] {
             let mut m = request("000000001234", "840");
             m.remove(de);
             let d = run(&ctx, &m, &account(100 * ONE_DOLLAR_TOKEN), 100);

@@ -172,7 +172,7 @@ pub async fn serve_connection(sock: TcpStream, ctx: Arc<Context>) -> std::io::Re
             }
 
             for job in outcome.after {
-                settle(&ctx, job).await;
+                settle(&ctx, job, &tx).await;
             }
         });
     }

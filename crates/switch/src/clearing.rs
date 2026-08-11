@@ -187,6 +187,8 @@ mod tests {
             currency,
             mcc,
             rrn: "622307000042".into(),
+            stan: "000042".into(),
+            transmission: "0811120000".into(),
             captured_minor: 0,
             confirmed: true,
             closed: false,

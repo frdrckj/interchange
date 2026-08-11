@@ -129,7 +129,12 @@ pub enum AfterResponse {
         auth_code: String,
         amount_minor: i64,
         currency: u16,
+        transmission: String,
         pan_token: PanToken,
+    },
+    SubmitRelease {
+        auth_id: B256,
+        rrn: String,
     },
     SubmitCapture {
         auth_id: B256,
@@ -169,6 +174,7 @@ pub fn dispatch(ctx: &Context, request: &Message) -> Result<Outcome, CodecError>
         Mti::NETWORK_REQUEST => Ok(Outcome::reply(network_response(ctx, request)?)),
         Mti::AUTH_REQUEST => authorize(ctx, request),
         Mti::PRESENTMENT => crate::clearing::present(ctx, request),
+        Mti::REVERSAL_REQUEST => crate::reversal::reverse(ctx, request),
         other => {
             // Decodable but not something we answer. DE 39 12 is the honest reply
             // rather than silence.
@@ -277,6 +283,8 @@ fn authorize(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
         currency: parsed.currency,
         mcc: parsed.mcc,
         rrn: parsed.rrn.clone(),
+        stan: parsed.stan.clone(),
+        transmission: parsed.transmission.clone(),
         captured_minor: 0,
         confirmed: false,
         closed: false,
@@ -316,6 +324,7 @@ fn authorize(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
             auth_code: approval.auth_code,
             amount_minor: parsed.amount_minor,
             currency: parsed.currency,
+            transmission: parsed.transmission.clone(),
             pan_token,
         }],
     })

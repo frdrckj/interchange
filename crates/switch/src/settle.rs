@@ -97,11 +97,32 @@ pub async fn submit_lock(
     }
 }
 
+/// Where an unprompted advice goes. The acquirer link that sent the request.
+pub type Outbound = tokio::sync::mpsc::Sender<bytes::Bytes>;
+
 /// Run the chain half of an approval or a presentment, and record what happened.
-pub async fn settle(ctx: &Context, job: AfterResponse) {
+pub async fn settle(ctx: &Context, job: AfterResponse, out: &Outbound) {
     match job {
-        AfterResponse::SubmitLock { .. } => settle_lock(ctx, job).await,
+        AfterResponse::SubmitLock { .. } => settle_lock(ctx, job, out).await,
         AfterResponse::SubmitCapture { .. } => settle_capture(ctx, job).await,
+        AfterResponse::SubmitRelease { auth_id, rrn } => {
+            // A reversal. The reserve is already back in memory, so this is only
+            // the chain catching up. If it never lands, the hold expires on its
+            // own and the user's escape hatch still works, which is why this
+            // failing is a log rather than an exposure.
+            let Some(chain) = ctx.chain.as_ref() else {
+                return;
+            };
+            match chain.release(auth_id).await {
+                Ok(tx) => info!(%rrn, tx = %tx, "hold released onchain"),
+                Err(e) => warn!(
+                    %rrn,
+                    auth_id = %auth_id,
+                    error = %e,
+                    "release did not land, the hold will expire instead"
+                ),
+            }
+        }
     }
 }
 
@@ -165,18 +186,29 @@ async fn settle_capture(ctx: &Context, job: AfterResponse) {
     }
 }
 
-async fn settle_lock(ctx: &Context, job: AfterResponse) {
+async fn settle_lock(ctx: &Context, job: AfterResponse, out: &Outbound) {
     let AfterResponse::SubmitLock {
         auth_id,
         amount_token,
+        amount_minor,
+        currency,
         rrn,
         stan,
+        transmission,
         ..
     } = &job
     else {
         return;
     };
-    let (auth_id, rrn, stan, amount_token) = (*auth_id, rrn.clone(), stan.clone(), *amount_token);
+    let (auth_id, rrn, stan, amount_token, amount_minor, currency, transmission) = (
+        *auth_id,
+        rrn.clone(),
+        stan.clone(),
+        *amount_token,
+        *amount_minor,
+        *currency,
+        transmission.clone(),
+    );
 
     let Some(chain) = ctx.chain.as_ref() else {
         // No chain wired up. Leaving the reservation in place would slowly starve
@@ -206,6 +238,35 @@ async fn settle_lock(ctx: &Context, job: AfterResponse) {
                 reason = %reason,
                 "APPROVED BUT NOT LOCKED: exposure recorded"
             );
+
+            // Spec section 5.3.2. The acquirer holds an approval code for a
+            // transaction nothing backs, and has no way to know unless we say so.
+            // A 0420 down the same link is the only mechanism there is.
+            let advice_stan = ctx.auth_codes.next();
+            let advice_stan: String = advice_stan
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .chain(std::iter::repeat('0'))
+                .take(6)
+                .collect();
+            let advice = crate::reversal::Advice {
+                original_mti: iso8583::Mti::AUTH_REQUEST,
+                original_stan: &stan,
+                original_transmission: &transmission,
+                rrn: &rrn,
+                amount_minor,
+                currency,
+            };
+            match crate::reversal::chain_failed_advice(ctx, &advice, &advice_stan)
+                .and_then(|m| m.encode(&ctx.spec))
+            {
+                Ok(bytes) => {
+                    if out.send(bytes).await.is_err() {
+                        error!(%rrn, "could not send the 0420, the link is gone");
+                    }
+                }
+                Err(e) => error!(%rrn, error = %e, "could not build the 0420 advice"),
+            }
         }
     }
 }
@@ -238,6 +299,7 @@ mod tests {
             auth_code: "A1B2C3".into(),
             amount_minor: 1234,
             currency: 840,
+            transmission: "0811120000".into(),
             pan_token: crate::token::tokenize(
                 "4111111111111111",
                 b"0123456789abcdef0123456789abcdef",

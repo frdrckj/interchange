@@ -73,6 +73,7 @@ fn auth_request() -> Message {
     m.set(2, FieldValue::text(PAN)).unwrap();
     m.set(3, FieldValue::text("000000")).unwrap();
     m.set(4, FieldValue::text("000000001234")).unwrap();
+    m.set(7, FieldValue::text("0811120000")).unwrap();
     m.set(11, FieldValue::text("000042")).unwrap();
     m.set(14, FieldValue::text("3012")).unwrap();
     m.set(18, FieldValue::text("5812")).unwrap();

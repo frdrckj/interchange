@@ -11,6 +11,13 @@ use tokio_util::codec::Framed;
 pub struct Terminal {
     framed: Framed<TcpStream, tokio_util::codec::LengthDelimitedCodec>,
     spec: Spec,
+    /// Messages read while looking for a particular reply.
+    ///
+    /// The switch sends 0420 advices unprompted, so a read that is waiting for a
+    /// specific STAN will sometimes see one first. Dropping it would lose the
+    /// only notice the acquirer gets that an approval it holds is worthless, so
+    /// it waits here instead and the next recv finds it.
+    pending: std::collections::VecDeque<Message>,
     pub acquirer_id: String,
 }
 
@@ -29,6 +36,7 @@ impl Terminal {
         Ok(Terminal {
             framed: Framed::new(sock, switch::frame::codec()),
             spec,
+            pending: std::collections::VecDeque::new(),
             acquirer_id: acquirer_id.to_string(),
         })
     }
@@ -50,12 +58,24 @@ impl Terminal {
     }
 
     pub async fn recv(&mut self) -> Result<Message> {
+        if let Some(m) = self.pending.pop_front() {
+            return Ok(m);
+        }
+        self.read_one().await
+    }
+
+    async fn read_one(&mut self) -> Result<Message> {
         let raw = self
             .framed
             .next()
             .await
             .ok_or_else(|| anyhow!("switch closed the link"))??;
         Ok(Message::decode(&raw, &self.spec)?)
+    }
+
+    /// Anything read out of order and not yet consumed.
+    pub fn pending(&self) -> &std::collections::VecDeque<Message> {
+        &self.pending
     }
 
     /// Send and wait for the next message back.
@@ -79,11 +99,25 @@ impl Terminal {
             .ok_or_else(|| anyhow!("cannot correlate a message with no STAN"))?
             .to_string();
         self.send(m).await?;
+
+        // Check anything already set aside before reading more.
+        if let Some(i) = self
+            .pending
+            .iter()
+            .position(|p| p.text(11) == Some(stan.as_str()))
+        {
+            if let Some(found) = self.pending.remove(i) {
+                return Ok(found);
+            }
+        }
+
         loop {
-            let r = self.recv().await?;
+            let r = self.read_one().await?;
             if r.text(11) == Some(stan.as_str()) {
                 return Ok(r);
             }
+            // Somebody else's reply, or an unprompted advice. Keep it.
+            self.pending.push_back(r);
         }
     }
 
