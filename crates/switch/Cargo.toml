@@ -34,5 +34,9 @@ terminal-sim = { path = "../terminal-sim" }
 criterion.workspace = true
 tempfile.workspace = true
 
+[[bench]]
+name = "auth"
+harness = false
+
 [lints]
 workspace = true

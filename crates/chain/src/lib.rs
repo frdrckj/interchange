@@ -6,9 +6,11 @@
 //! breaking Anvil, because a broken node fails in ways a reverting contract does
 //! not, and the two need different handling.
 
+pub mod alloy_client;
 pub mod client;
 pub mod mock;
 
+pub use alloy_client::AlloyChainClient;
 pub use client::{ChainClient, TxFailure};
 pub use mock::MockChainClient;
 

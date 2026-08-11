@@ -3,6 +3,7 @@
 
 pub mod clearing;
 pub mod failure;
+pub mod flood;
 pub mod happy_path;
 
 use anyhow::{anyhow, Result};
@@ -13,7 +14,7 @@ use anyhow::{anyhow, Result};
 /// chain-fail and race are absent on purpose: both need the switch's chain
 /// client put into a specific state, which a terminal on the other end of a
 /// socket cannot do. They live in the integration tests, which can.
-pub const ALL: [&str; 8] = [
+pub const ALL: [&str; 9] = [
     "happy-path",
     "tip-adjust",
     "over-tolerance",
@@ -22,6 +23,7 @@ pub const ALL: [&str; 8] = [
     "yen-purchase",
     "reversal",
     "orphan-reversal",
+    "flood",
 ];
 
 pub async fn run(name: &str, target: std::net::SocketAddr) -> Result<()> {
@@ -37,6 +39,9 @@ pub async fn run(name: &str, target: std::net::SocketAddr) -> Result<()> {
                 _ => failure::orphan_reversal(&mut term).await,
             }
         }
+        // A short burst by default. `terminal-sim flood --count N` for the real
+        // measurement.
+        "flood" => flood::run(target, 200).await,
         other => Err(anyhow!(
             "unknown scenario {other}. known: {}",
             ALL.join(", ")
