@@ -67,6 +67,28 @@ pub struct HoldConfig {
     pub expiry_secs: i64,
 }
 
+/// Which card maps to which vault account.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountEntry {
+    pub pan: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Accounts {
+    #[serde(default)]
+    pub accounts: Vec<AccountEntry>,
+}
+
+impl Accounts {
+    pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        Ok(toml::from_str(&raw)?)
+    }
+}
+
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();

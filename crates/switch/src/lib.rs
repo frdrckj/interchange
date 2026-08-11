@@ -19,6 +19,7 @@ pub mod reversal;
 pub mod server;
 pub mod settle;
 pub mod token;
+pub mod watcher;
 
 pub use config::Config;
 pub use handler::{AfterResponse, Context, Outcome, ResponseCode};

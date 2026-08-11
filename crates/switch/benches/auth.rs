@@ -108,9 +108,7 @@ fn stages(cr: &mut Criterion) {
         b.iter(|| Message::decode(black_box(&wire), black_box(&spec)).unwrap())
     });
 
-    g.bench_function("parse", |b| {
-        b.iter(|| parse(black_box(&request)).unwrap())
-    });
+    g.bench_function("parse", |b| b.iter(|| parse(black_box(&request)).unwrap()));
 
     g.bench_function("decide", |b| {
         b.iter(|| {
@@ -161,6 +159,7 @@ fn stages(cr: &mut Criterion) {
                     transmission: "0811120000".into(),
                     captured_minor: 0,
                     confirmed: false,
+                    confirmed_block: None,
                     closed: false,
                 },
             )

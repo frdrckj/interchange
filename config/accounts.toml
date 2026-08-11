@@ -1,0 +1,20 @@
+# Which card maps to which vault account.
+#
+# The switch does not enrol cards on the fly: an unknown token answers 14 rather
+# than creating something. Only the published test numbers are accepted, and the
+# tokenizer refuses anything else even if it passes Luhn.
+#
+# `just dev` writes run/accounts.toml with the address it actually deployed and
+# funded, and passes that instead of this file.
+
+[[accounts]]
+pan = "4111111111111111"
+address = "0x90F79bf6EB2c4f870365E785982E1f101E93b906"
+
+[[accounts]]
+pan = "5555555555554444"
+address = "0x90F79bf6EB2c4f870365E785982E1f101E93b906"
+
+[[accounts]]
+pan = "378282246310005"
+address = "0x90F79bf6EB2c4f870365E785982E1f101E93b906"

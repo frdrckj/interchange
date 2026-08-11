@@ -23,6 +23,12 @@ const ACCOUNT: Address = Address::repeat_byte(0x66);
 /// Plenty, so nothing in these tests declines for want of money.
 const BALANCE: u128 = 1_000_000_000_000_000;
 
+/// A second cardholder with almost nothing, mirroring what `just dev` sets up.
+/// The daily limit would otherwise fire before any balance check could, so
+/// without an account this thin the insufficient-funds scenario is unreachable.
+const THIN: Address = Address::repeat_byte(0x77);
+const THIN_BALANCE: u128 = 10_000_000;
+
 fn spec() -> Spec {
     Spec::load(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -32,7 +38,11 @@ fn spec() -> Spec {
 }
 
 async fn start() -> (SocketAddr, Arc<MockChainClient>) {
-    let chain = Arc::new(MockChainClient::new().with_balance(ACCOUNT, BALANCE));
+    let chain = Arc::new(
+        MockChainClient::new()
+            .with_balance(ACCOUNT, BALANCE)
+            .with_balance(THIN, THIN_BALANCE),
+    );
 
     let mut ctx = Context::new(
         spec(),
@@ -53,9 +63,16 @@ async fn start() -> (SocketAddr, Arc<MockChainClient>) {
     .with_chain(chain.clone());
 
     for pan in switch::token::TEST_PANS {
-        ctx = ctx.enrol(pan, ACCOUNT).unwrap();
+        // Amex is the thin one, same mapping scripts/dev.sh writes.
+        let account = if pan == "378282246310005" {
+            THIN
+        } else {
+            ACCOUNT
+        };
+        ctx = ctx.enrol(pan, account).unwrap();
     }
     ctx.cache.put(ACCOUNT, BALANCE, 100);
+    ctx.cache.put(THIN, THIN_BALANCE, 100);
     ctx.set_head(100);
 
     let server = Server::bind("127.0.0.1:0".parse().unwrap(), Arc::new(ctx))

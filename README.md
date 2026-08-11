@@ -34,8 +34,9 @@ Measured, not estimated. Method and machine in
 | | |
 |---|---|
 | Authorization decision | 2.46 µs |
-| Round trip over a socket | 28.6 µs p50, 53.8 µs p99 |
-| Throughput, one connection | 32,818 messages per second |
+| Round trip over a socket | 28.3 µs p50, 45.7 µs p99 |
+| Same, with a live chain behind it | 55.3 µs p50 |
+| Throughput, one connection | 33,196 messages per second |
 | `lock()` against Anvil | 1.955 ms p50 |
 | Codec fuzzing | 857,332,237 executions, no findings |
 
@@ -73,7 +74,7 @@ To watch it work, in one terminal:
 just dev
 ```
 
-which starts Anvil, deploys the vault, funds a test cardholder with 1000 USDC
+which starts Anvil, deploys the vault, funds a test cardholder with 1,000,000 USDC
 and runs the switch. In another:
 
 ```
@@ -84,6 +85,19 @@ cargo run -q -p terminal-sim -- flood --count 2000
 ```
 
 `terminal-sim list` prints every scenario.
+
+### The whole path in one run
+
+```
+./scripts/demo.sh
+```
+
+Tap, approve, lock, clear, capture, reverse, reconcile. A recording of it is at
+[docs/demo.cast](docs/demo.cast), playable with `asciinema play docs/demo.cast`.
+
+The last thing it prints is worth checking by hand: the vault's `totalSettledOut`
+and the merchant's token balance are the same number, which is invariant I2
+holding on a live chain rather than in a test.
 
 ## Commands
 
@@ -96,6 +110,7 @@ cargo run -q -p terminal-sim -- flood --count 2000
 | `just bench` | criterion, the authorization path |
 | `just fuzz [secs]` | the codec fuzzer, one hour by default |
 | `just recon` | three-way reconciliation report |
+| `just demo` | the whole path against a running switch, recordable |
 | `just guard` | check nothing internal is tracked |
 
 ## Where to start reading

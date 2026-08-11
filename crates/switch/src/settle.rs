@@ -100,6 +100,35 @@ pub async fn submit_lock(
 /// Where an unprompted advice goes. The acquirer link that sent the request.
 pub type Outbound = tokio::sync::mpsc::Sender<bytes::Bytes>;
 
+/// A job and the link that should hear about it if it goes wrong.
+pub type SettleJob = (AfterResponse, Outbound);
+
+/// How many settlements may be waiting before the handler has to wait too.
+///
+/// Settlement runs off the authorization path on purpose. A chain write takes
+/// milliseconds and a decision takes microseconds, so doing the write inside the
+/// handler makes authorization throughput a function of chain throughput, which
+/// is the coupling this whole design exists to break. Measured, that difference
+/// was 683 messages a second against 32,818.
+///
+/// The queue is bounded rather than unbounded because a switch that accepts work
+/// faster than it can settle it forever is a switch that runs out of memory. When
+/// it fills, backpressure reaches the acquirer link, which is where it belongs.
+pub const SETTLE_QUEUE: usize = 1024;
+
+/// Drains the settlement queue.
+///
+/// One worker, because one delegate key is one nonce sequence and submissions
+/// serialise anyway. More workers would queue on the same mutex one layer down.
+pub async fn settlement_worker(
+    ctx: std::sync::Arc<Context>,
+    mut rx: tokio::sync::mpsc::Receiver<SettleJob>,
+) {
+    while let Some((job, out)) = rx.recv().await {
+        settle(&ctx, job, &out).await;
+    }
+}
+
 /// Run the chain half of an approval or a presentment, and record what happened.
 pub async fn settle(ctx: &Context, job: AfterResponse, out: &Outbound) {
     match job {
@@ -219,7 +248,13 @@ async fn settle_lock(ctx: &Context, job: AfterResponse, out: &Outbound) {
 
     match submit_lock(chain.as_ref(), ctx.retry, &job).await {
         SettleOutcome::Confirmed { .. } => {
-            ctx.holds.confirm(auth_id);
+            // The block matters: it is how the authorization path knows whether
+            // the balance cache has caught up with this lock yet.
+            let at = chain
+                .block_number()
+                .await
+                .unwrap_or_else(|_| ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed));
+            ctx.holds.confirm(auth_id, at);
         }
         SettleOutcome::Exposed { reason, attempts } => {
             // Spec section 5.3. The acquirer holds an approval nothing backs.

@@ -43,6 +43,14 @@ bench:
 recon:
     cargo run -q -p recon -- report
 
+# Tap to reconciliation, against a switch started by `just dev`.
+demo:
+    ./scripts/demo.sh
+
+# Same, recorded. Needs asciinema.
+demo-record:
+    asciinema rec docs/demo.cast --overwrite --command ./scripts/demo.sh
+
 # Fails if anything internal or key-shaped is tracked.
 guard:
     ./scripts/check-internal.sh

@@ -7,7 +7,8 @@ out to be measuring the wrong thing, that is said rather than quietly corrected.
 ## The short version
 
 The switch decides in about **2.5 microseconds** and answers over a socket in
-about **29 microseconds**. A chain write against a local Anvil takes about
+about **28 microseconds**, and it still answers in about **55 microseconds** with
+a real chain behind it. A chain write against a local Anvil takes about
 **2 milliseconds**, which is roughly seventy times longer than the entire
 network round trip and eight hundred times longer than the decision.
 
@@ -85,18 +86,18 @@ complete request and response rather than a share of a pipeline.
 
 | | |
 |---|---|
-| p50 | 28.6 µs |
-| p95 | 37.6 µs |
-| p99 | 53.8 µs |
-| max | 379.6 µs |
-| throughput | 32,818 messages per second |
+| p50 | 28.3 µs |
+| p95 | 36.2 µs |
+| p99 | 45.7 µs |
+| max | 364.1 µs |
+| throughput | 33,196 messages per second |
 
-The gap between 2.46 µs of work and 28.6 µs of round trip is the socket: two
+The gap between 2.46 µs of work and 28.3 µs of round trip is the socket: two
 syscalls, the loopback stack, a task wakeup and the framing codec. Ten times the
 decision, and still four orders of magnitude inside the issuer window.
 
-The spec asks for p99 under 150 ms of switch-internal processing. It is 53.8 µs,
-which is about 2,800 times under budget. The test asserts that floor so a
+The spec asks for p99 under 150 ms of switch-internal processing. It is 45.7 µs,
+which is about 3,300 times under budget. The test asserts that floor so a
 regression that made it a thousand times worse would still be caught.
 
 ## The chain
@@ -119,6 +120,59 @@ This is left in the document rather than deleted because it is the most useful
 thing in it. A measurement harness that costs more than the thing it measures
 will happily tell you a story that is off by two orders of magnitude, and it
 will not look wrong.
+
+## Under load against a real chain
+
+The socket numbers above use a mock chain, which measures the switch. This
+measures the system: a release build, a live Anvil with the vault deployed, and
+two thousand authorizations that each produce a real `lock()`.
+
+| | Mock chain, 5000 msgs | Live Anvil, 2000 msgs |
+|---|---|---|
+| p50 | 28.3 µs | 55.3 µs |
+| p95 | 36.2 µs | 7.08 ms |
+| p99 | 45.7 µs | 8.17 ms |
+| throughput | 33,196 /s | 520 /s |
+
+The p50 barely moves. That is the design working: the response does not wait for
+the chain, so a typical transaction is answered at the same speed whether the
+chain is a mock or a real node.
+
+The p95 is the burst running out. Settlement has a bounded queue, and once it
+fills the handler waits to enqueue, which stalls the read loop and pushes
+backpressure onto the socket. Two thousand authorizations against a chain that
+settles a few hundred a second is more work than the queue absorbs, so the tail
+is the chain rather than the switch. That is the correct shape: a switch that
+accepted work faster than it could settle it forever would run out of memory
+instead.
+
+### Two findings from measuring this rather than assuming it
+
+**Settlement was on the read path.** The handler awaited the chain write while
+still holding the permit that bounds messages in flight on that link, so every
+authorization paid for the settlement of the one before it. Three hundred
+messages ran at a p50 of 1.83 ms, which is a chain round trip, not a decision.
+Moving settlement to its own bounded queue and worker took the p50 to 55 µs,
+about thirty three times better and back in line with the mock.
+
+Sustained throughput did not improve, and saying it did would be wrong: the two
+runs are not comparable, because the shorter one never filled the queue and the
+longer one did. Throughput against a real chain is bounded by the chain in either
+design. What changed is that a single transaction is no longer charged for it.
+
+The coupling was invisible until there was a real chain behind it. With a mock,
+settlement was free, so holding the permit through it cost nothing and the
+architecture looked fine.
+
+**A quarter of a second of the tail was the client library.** The first
+measurement showed p95 at 253 ms and p99 at 254 ms, suspiciously flat, and
+sustained throughput of 15 messages a second. That was alloy's default receipt
+poll interval, which is sensible for a chain with seconds between blocks and
+absurd against one that mines instantly. Setting it to 5 ms took the same run
+from 137 seconds to 3.85 seconds. Nothing about the chain changed.
+
+Both are the same lesson as the `cast` correction above: a number that looks like
+a property of the system is often a property of how it was measured.
 
 ## So why can the chain write not go inside the window
 
@@ -171,6 +225,11 @@ chain write in a smaller costume.
 message at a time. Concurrency is bounded at sixty four in flight per link, and
 what happens at that boundary is tested for correctness rather than measured for
 speed.
+
+**One delegate key.** Chain submissions serialise behind a mutex, because one key
+is one nonce sequence. Sustained settlement throughput is therefore one chain
+round trip at a time, and sharding across several delegate keys is the obvious
+lever nobody has pulled.
 
 **One machine, one architecture.** Absolute numbers will differ elsewhere. The
 ratios are the durable part.

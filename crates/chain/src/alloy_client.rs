@@ -5,6 +5,7 @@ use alloy::providers::{DynProvider, Provider, ProviderBuilder};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use async_trait::async_trait;
+use std::sync::Arc;
 
 sol! {
     #[sol(rpc)]
@@ -26,6 +27,15 @@ pub struct AlloyChainClient {
     provider: DynProvider,
     vault: Address,
     delegate: Address,
+    /// One key is one nonce sequence.
+    ///
+    /// Several locks submitted at once from the same delegate race for the same
+    /// nonce, and the loser is either replaced or stuck. Queueing them is not a
+    /// performance choice, it is what having one signer means.
+    ///
+    /// ponytail: serialises every submission behind one key. Shard across
+    /// several delegate keys if the chain round trip ever becomes the limit.
+    submit: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for AlloyChainClient {
@@ -37,6 +47,10 @@ impl std::fmt::Debug for AlloyChainClient {
             .finish()
     }
 }
+
+/// How often to ask whether a transaction has landed. Loopback only, so this is
+/// cheap; on a real network it would be rude.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectError {
@@ -77,19 +91,28 @@ impl AlloyChainClient {
         if !is_loopback(rpc_url) {
             return Err(ConnectError::NotLoopback(rpc_url.to_string()));
         }
-        let url = rpc_url.parse().map_err(|e: url::ParseError| ConnectError::Connect {
-            url: rpc_url.to_string(),
-            source: Box::new(e),
-        })?;
+        let url = rpc_url
+            .parse()
+            .map_err(|e: url::ParseError| ConnectError::Connect {
+                url: rpc_url.to_string(),
+                source: Box::new(e),
+            })?;
         let delegate = signer.address();
+        // The default receipt poll interval is tuned for a public chain with
+        // seconds between blocks. Against a local node that mines instantly it
+        // turns a two millisecond write into a quarter second of waiting, which
+        // showed up as a p95 of 253ms under load and was entirely the poller
+        // rather than the chain.
+        let client = alloy::rpc::client::RpcClient::new_http(url).with_poll_interval(POLL_INTERVAL);
         let provider = ProviderBuilder::new()
             .wallet(EthereumWallet::from(signer))
-            .connect_http(url)
+            .connect_client(client)
             .erased();
         Ok(AlloyChainClient {
             provider,
             vault,
             delegate,
+            submit: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -150,6 +173,7 @@ impl ChainClient for AlloyChainClient {
         expiry: u64,
         mcc: u16,
     ) -> Result<B256, TxFailure> {
+        let _queue = self.submit.lock().await;
         let vault = ISettlementVaultCalls::new(self.vault, &self.provider);
         let pending = vault
             .lock(auth_id, account, U256::from(amount), expiry, mcc)
@@ -167,6 +191,7 @@ impl ChainClient for AlloyChainClient {
     }
 
     async fn capture(&self, auth_id: B256, amount: u128) -> Result<B256, TxFailure> {
+        let _queue = self.submit.lock().await;
         let vault = ISettlementVaultCalls::new(self.vault, &self.provider);
         let pending = vault
             .capture(auth_id, U256::from(amount))
@@ -184,8 +209,13 @@ impl ChainClient for AlloyChainClient {
     }
 
     async fn release(&self, auth_id: B256) -> Result<B256, TxFailure> {
+        let _queue = self.submit.lock().await;
         let vault = ISettlementVaultCalls::new(self.vault, &self.provider);
-        let pending = vault.release(auth_id).send().await.map_err(Self::classify)?;
+        let pending = vault
+            .release(auth_id)
+            .send()
+            .await
+            .map_err(Self::classify)?;
         let receipt = pending.get_receipt().await.map_err(Self::classify)?;
         if !receipt.status() {
             return Err(TxFailure::Reverted(format!(
@@ -207,7 +237,10 @@ impl ChainClient for AlloyChainClient {
     }
 
     async fn block_number(&self) -> Result<u64, TxFailure> {
-        self.provider.get_block_number().await.map_err(Self::classify)
+        self.provider
+            .get_block_number()
+            .await
+            .map_err(Self::classify)
     }
 }
 

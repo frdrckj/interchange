@@ -54,7 +54,10 @@ async fn a_lock_round_trip_against_anvil() {
         .expect("set INTERCHANGE_DELEGATE_KEY");
 
     let head = client.block_number().await.unwrap();
-    println!("connected at block {head}, delegate {}", client.delegate_address());
+    println!(
+        "connected at block {head}, delegate {}",
+        client.delegate_address()
+    );
 
     // A read, for comparison. This is what the balance cache would cost if the
     // switch were foolish enough to do it on the authorization path.
@@ -86,7 +89,10 @@ async fn a_lock_round_trip_against_anvil() {
             .unwrap_or_else(|e| panic!("lock {i} failed: {e}"));
         writes.push(at.elapsed());
     }
-    println!("lock() submit to receipt    {}", percentiles(writes.clone()));
+    println!(
+        "lock() submit to receipt    {}",
+        percentiles(writes.clone())
+    );
 
     writes.sort();
     let p50 = writes.get(writes.len() / 2).copied().unwrap_or_default();

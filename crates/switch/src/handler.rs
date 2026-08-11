@@ -93,6 +93,9 @@ pub struct Context {
     pub chain: Option<Arc<dyn chain::ChainClient>>,
     pub exposure: Arc<crate::exposure::ExposureBook>,
     pub retry: crate::settle::RetryPolicy,
+    /// Settlement runs off the authorization path through this. None means the
+    /// caller settles inline, which is what the tests want.
+    pub settle_tx: Option<tokio::sync::mpsc::Sender<crate::settle::SettleJob>>,
 }
 
 impl std::fmt::Debug for Context {
@@ -236,10 +239,11 @@ fn authorize(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
         )?));
     };
 
+    let cached = ctx.cache.read(address);
     let reserved = ctx.holds.reserved_for(address);
     let view = AccountView {
         address,
-        cached: ctx.cache.read(address),
+        cached,
         active_holds: reserved.confirmed,
         inflight_locks: reserved.inflight,
         // Velocity and daily spend come from the ledger in a later phase. Zero
@@ -287,6 +291,7 @@ fn authorize(ctx: &Context, request: &Message) -> Result<Outcome, CodecError> {
         transmission: parsed.transmission.clone(),
         captured_minor: 0,
         confirmed: false,
+        confirmed_block: None,
         closed: false,
     };
     if !ctx.holds.reserve(approval.auth_id, reservation) {
@@ -381,6 +386,7 @@ impl Context {
             chain: None,
             exposure: Arc::new(crate::exposure::ExposureBook::new()),
             retry: crate::settle::RetryPolicy::default(),
+            settle_tx: None,
         }
     }
 
@@ -411,6 +417,14 @@ impl Context {
 
     pub fn with_retry(mut self, r: crate::settle::RetryPolicy) -> Self {
         self.retry = r;
+        self
+    }
+
+    pub fn with_settle_queue(
+        mut self,
+        tx: tokio::sync::mpsc::Sender<crate::settle::SettleJob>,
+    ) -> Self {
+        self.settle_tx = Some(tx);
         self
     }
 
