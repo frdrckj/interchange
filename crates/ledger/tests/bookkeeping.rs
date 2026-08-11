@@ -16,6 +16,8 @@ async fn store() -> LedgerStore {
     s
 }
 
+const USD: u16 = 840;
+
 fn hold(auth: &str, amount: i64) -> HoldRecord {
     HoldRecord {
         auth_id: auth.into(),
@@ -25,6 +27,8 @@ fn hold(auth: &str, amount: i64) -> HoldRecord {
         pan_token: TOKEN.into(),
         address: ADDR.into(),
         amount_minor: amount,
+        // 20 percent, matching MCC 5812 in config/mcc.toml.
+        max_capture_minor: amount + amount / 5,
         currency: 840,
         mcc: 5812,
         expiry: 1_790_000_000,
@@ -42,13 +46,13 @@ async fn a_hold_reserves_and_nothing_is_created() {
     s.record_hold(&hold("a", 5000), NOW).await.unwrap();
 
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderHeld)
+        s.account_balance(LedgerAccount::CardholderHeld, USD)
             .await
             .unwrap(),
         5000
     );
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderAvailable)
+        s.account_balance(LedgerAccount::CardholderAvailable, USD)
             .await
             .unwrap(),
         -5000
@@ -63,13 +67,15 @@ async fn a_capture_moves_money_out_of_the_reserve() {
     s.record_capture("a", 5000, NOW).await.unwrap();
 
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderHeld)
+        s.account_balance(LedgerAccount::CardholderHeld, USD)
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        s.account_balance(LedgerAccount::Settlement).await.unwrap(),
+        s.account_balance(LedgerAccount::Settlement, USD)
+            .await
+            .unwrap(),
         5000
     );
     assert!(s.unbalanced_entries().await.unwrap().is_empty());
@@ -85,13 +91,15 @@ async fn partial_captures_accumulate_and_still_balance() {
 
     assert_eq!(s.hold("a").await.unwrap().unwrap().captured_minor, 3500);
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderHeld)
+        s.account_balance(LedgerAccount::CardholderHeld, USD)
             .await
             .unwrap(),
         1500
     );
     assert_eq!(
-        s.account_balance(LedgerAccount::Settlement).await.unwrap(),
+        s.account_balance(LedgerAccount::Settlement, USD)
+            .await
+            .unwrap(),
         3500
     );
     assert!(s.unbalanced_entries().await.unwrap().is_empty());
@@ -106,17 +114,19 @@ async fn a_tip_adjustment_draws_the_excess_from_available_not_from_the_reserve()
     s.record_capture("a", 5800, NOW).await.unwrap();
 
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderHeld)
+        s.account_balance(LedgerAccount::CardholderHeld, USD)
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        s.account_balance(LedgerAccount::Settlement).await.unwrap(),
+        s.account_balance(LedgerAccount::Settlement, USD)
+            .await
+            .unwrap(),
         5800
     );
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderAvailable)
+        s.account_balance(LedgerAccount::CardholderAvailable, USD)
             .await
             .unwrap(),
         -5800,
@@ -138,7 +148,7 @@ async fn releasing_gives_the_remainder_back() {
 
     assert_eq!(returned, 3500);
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderHeld)
+        s.account_balance(LedgerAccount::CardholderHeld, USD)
             .await
             .unwrap(),
         0
@@ -162,13 +172,13 @@ async fn expiry_returns_everything_uncaptured() {
 
     assert_eq!(returned, 5000);
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderHeld)
+        s.account_balance(LedgerAccount::CardholderHeld, USD)
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderAvailable)
+        s.account_balance(LedgerAccount::CardholderAvailable, USD)
             .await
             .unwrap(),
         0,
@@ -190,11 +200,13 @@ async fn an_exposure_parks_the_shortfall_somewhere_recon_can_see_it() {
     assert_eq!(h.status, HoldStatus::Exposed);
     assert_eq!(h.exposed_minor, 5000);
     assert_eq!(
-        s.account_balance(LedgerAccount::Exposure).await.unwrap(),
+        s.account_balance(LedgerAccount::Exposure, USD)
+            .await
+            .unwrap(),
         5000
     );
     assert_eq!(
-        s.account_balance(LedgerAccount::CardholderHeld)
+        s.account_balance(LedgerAccount::CardholderHeld, USD)
             .await
             .unwrap(),
         0,
@@ -228,14 +240,18 @@ async fn the_whole_ledger_nets_to_zero_after_a_realistic_day() {
     );
 
     let total = s
-        .account_balance(LedgerAccount::CardholderAvailable)
+        .account_balance(LedgerAccount::CardholderAvailable, USD)
         .await
         .unwrap()
-        + s.account_balance(LedgerAccount::CardholderHeld)
+        + s.account_balance(LedgerAccount::CardholderHeld, USD)
             .await
             .unwrap()
-        + s.account_balance(LedgerAccount::Settlement).await.unwrap()
-        + s.account_balance(LedgerAccount::Exposure).await.unwrap();
+        + s.account_balance(LedgerAccount::Settlement, USD)
+            .await
+            .unwrap()
+        + s.account_balance(LedgerAccount::Exposure, USD)
+            .await
+            .unwrap();
     assert_eq!(total, 0, "the ledger as a whole does not net to zero");
 }
 
@@ -304,4 +320,195 @@ async fn the_message_log_records_traffic_without_any_card_data() {
             .unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].2.as_deref(), Some("00"));
+}
+
+// ------------------------------------------------- regressions from an audit
+
+#[tokio::test]
+async fn a_capture_after_the_hold_closed_is_refused() {
+    // Release, expiry and exposure all hand the reserve back. Capturing
+    // afterwards would draw from money that is no longer there.
+    for (kind, status) in [
+        (EntryKind::Release, HoldStatus::Released),
+        (EntryKind::Expire, HoldStatus::Expired),
+    ] {
+        let s = store().await;
+        s.record_hold(&hold("a", 5000), NOW).await.unwrap();
+        s.record_unwind("a", kind, status, NOW).await.unwrap();
+
+        let err = s.record_capture("a", 1000, NOW).await.unwrap_err();
+        assert!(
+            matches!(err, ledger::LedgerError::HoldNotOpen { .. }),
+            "{status}: {err:?}"
+        );
+        assert_eq!(
+            s.account_balance(LedgerAccount::Settlement, USD)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(s.unbalanced_entries().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_capture_after_an_exposure_is_refused() {
+    let s = store().await;
+    s.record_hold(&hold("a", 5000), NOW).await.unwrap();
+    s.record_exposure("a", 5000, NOW).await.unwrap();
+    assert!(matches!(
+        s.record_capture("a", 100, NOW).await.unwrap_err(),
+        ledger::LedgerError::HoldNotOpen { .. }
+    ));
+}
+
+#[tokio::test]
+async fn unwinding_twice_does_not_hand_the_remainder_back_twice() {
+    let s = store().await;
+    s.record_hold(&hold("a", 5000), NOW).await.unwrap();
+
+    assert_eq!(
+        s.record_unwind("a", EntryKind::Release, HoldStatus::Released, NOW)
+            .await
+            .unwrap(),
+        5000
+    );
+    let err = s
+        .record_unwind("a", EntryKind::Release, HoldStatus::Released, NOW)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ledger::LedgerError::HoldNotOpen { .. }),
+        "{err:?}"
+    );
+
+    assert_eq!(
+        s.account_balance(LedgerAccount::CardholderHeld, USD)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        s.account_balance(LedgerAccount::CardholderAvailable, USD)
+            .await
+            .unwrap(),
+        0,
+        "the cardholder got their money back exactly once"
+    );
+}
+
+#[tokio::test]
+async fn a_capture_beyond_the_ceiling_is_refused_by_the_ledger_too() {
+    // The switch checks this before it ever calls, but the ledger is the record
+    // of what happened and should not be able to record something the vault
+    // would have rejected.
+    let s = store().await;
+    s.record_hold(&hold("a", 5000), NOW).await.unwrap(); // ceiling 6000
+
+    s.record_capture("a", 6000, NOW).await.unwrap();
+    let s2 = store().await;
+    s2.record_hold(&hold("b", 5000), NOW).await.unwrap();
+    let err = s2.record_capture("b", 6001, NOW).await.unwrap_err();
+    assert!(
+        matches!(err, ledger::LedgerError::ExceedsCaptureCeiling { .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_zero_or_negative_capture_is_refused() {
+    let s = store().await;
+    s.record_hold(&hold("a", 5000), NOW).await.unwrap();
+    assert!(matches!(
+        s.record_capture("a", 0, NOW).await.unwrap_err(),
+        ledger::LedgerError::BadAmount(0)
+    ));
+    assert!(matches!(
+        s.record_capture("a", -100, NOW).await.unwrap_err(),
+        ledger::LedgerError::BadAmount(-100)
+    ));
+}
+
+#[tokio::test]
+async fn a_hold_closes_once_the_authorized_amount_has_settled() {
+    let s = store().await;
+    s.record_hold(&hold("a", 5000), NOW).await.unwrap();
+    s.record_capture("a", 4000, NOW).await.unwrap();
+    assert_eq!(
+        s.hold("a").await.unwrap().unwrap().status,
+        HoldStatus::Pending
+    );
+
+    s.record_capture("a", 1000, NOW).await.unwrap();
+    assert_eq!(
+        s.hold("a").await.unwrap().unwrap().status,
+        HoldStatus::Captured,
+        "the same rule the contract follows"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_captures_cannot_both_settle_the_same_room() {
+    // Two captures racing against one hold. Together they exceed the ceiling, so
+    // exactly one has to win.
+    let s = store().await;
+    s.record_hold(&hold("a", 5000), NOW).await.unwrap(); // ceiling 6000
+
+    let (r1, r2) = tokio::join!(
+        s.record_capture("a", 4000, NOW),
+        s.record_capture("a", 4000, NOW),
+    );
+    let winners = [r1.is_ok(), r2.is_ok()].iter().filter(|x| **x).count();
+    assert_eq!(winners, 1, "both captures settled against the same room");
+    assert_eq!(s.hold("a").await.unwrap().unwrap().captured_minor, 4000);
+    assert!(s.unbalanced_entries().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn balances_are_never_summed_across_currencies() {
+    // Adding yen to cents produces a number that means nothing, and it is a
+    // comfortable way to be wrong for a long time.
+    let s = store().await;
+
+    let mut usd = hold("usd", 1000);
+    usd.currency = 840;
+    s.record_hold(&usd, NOW).await.unwrap();
+
+    let mut jpy = hold("jpy", 1000);
+    jpy.currency = 392;
+    s.record_hold(&jpy, NOW).await.unwrap();
+
+    assert_eq!(
+        s.account_balance(LedgerAccount::CardholderHeld, 840)
+            .await
+            .unwrap(),
+        1000
+    );
+    assert_eq!(
+        s.account_balance(LedgerAccount::CardholderHeld, 392)
+            .await
+            .unwrap(),
+        1000
+    );
+
+    let all = s
+        .account_balances(LedgerAccount::CardholderHeld)
+        .await
+        .unwrap();
+    assert_eq!(all, vec![(392, 1000), (840, 1000)]);
+}
+
+#[tokio::test]
+async fn an_exposure_recorded_twice_would_be_refused_rather_than_disagreeing() {
+    let s = store().await;
+    s.record_hold(&hold("a", 5000), NOW).await.unwrap();
+    s.record_exposure("a", 5000, NOW).await.unwrap();
+    assert!(s.record_exposure("a", 5000, NOW).await.is_err());
+    assert_eq!(s.hold("a").await.unwrap().unwrap().exposed_minor, 5000);
+    assert_eq!(
+        s.account_balance(LedgerAccount::Exposure, USD)
+            .await
+            .unwrap(),
+        5000
+    );
 }

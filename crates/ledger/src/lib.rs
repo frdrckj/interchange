@@ -27,4 +27,20 @@ pub enum LedgerError {
 
     #[error("{kind} entry postings sum to {sum}, they must sum to zero")]
     Unbalanced { kind: &'static str, sum: i64 },
+
+    #[error("hold {auth_id} is {status}, so nothing more can move against it")]
+    HoldNotOpen {
+        auth_id: String,
+        status: models::HoldStatus,
+    },
+
+    #[error("hold {auth_id}: capturing to {requested} exceeds the ceiling of {ceiling}")]
+    ExceedsCaptureCeiling {
+        auth_id: String,
+        requested: i64,
+        ceiling: i64,
+    },
+
+    #[error("amount {0} is not a positive number of minor units")]
+    BadAmount(i64),
 }

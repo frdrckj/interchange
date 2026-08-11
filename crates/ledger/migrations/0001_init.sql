@@ -23,6 +23,11 @@ CREATE TABLE holds (
     pan_token      TEXT NOT NULL REFERENCES accounts (pan_token),
     address        TEXT NOT NULL,
     amount_minor   INTEGER NOT NULL,          -- in the currency's own minor units
+    -- The ceiling including MCC tolerance, worked out by the caller at
+    -- authorization time. Stored so the ledger can enforce it without needing to
+    -- know what a merchant category is, and so a later tolerance change cannot
+    -- re-price a hold that already exists.
+    max_capture_minor INTEGER NOT NULL,
     currency       INTEGER NOT NULL,          -- ISO 4217 numeric
     mcc            INTEGER NOT NULL,
     expiry         INTEGER NOT NULL,          -- unix seconds

@@ -155,6 +155,8 @@ pub struct HoldRecord {
     pub pan_token: String,
     pub address: String,
     pub amount_minor: i64,
+    /// Authorized amount plus MCC tolerance, fixed at authorization time.
+    pub max_capture_minor: i64,
     pub currency: u16,
     pub mcc: u16,
     pub expiry: i64,
