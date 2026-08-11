@@ -4,6 +4,7 @@ use crate::field::{render, FieldValue};
 use crate::mti::Mti;
 use crate::packager::{AsciiPackager, Packager};
 use crate::spec::Spec;
+use crate::trace::{Segment, SegmentKind, Trace};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -71,15 +72,77 @@ impl Message {
     }
 
     pub fn encode_with<P: Packager>(&self, spec: &Spec, p: &P) -> Result<Bytes, CodecError> {
+        self.encode_inner(spec, p, None)
+    }
+
+    /// The same bytes, plus where each one came from.
+    ///
+    /// Demo only. `encode` passes None and the tracing code is a branch that
+    /// never allocates on the hot path.
+    pub fn encode_traced(&self, spec: &Spec) -> Result<(Bytes, Trace), CodecError> {
+        let mut segments = Vec::with_capacity(self.fields.len() + 2);
+        let bytes = self.encode_inner(spec, &AsciiPackager, Some(&mut segments))?;
+        let trace = Trace { segments };
+        debug_assert!(
+            trace.is_exhaustive(bytes.len()),
+            "encode trace is not exhaustive: {:?}",
+            trace.coverage_error(bytes.len())
+        );
+        Ok((bytes, trace))
+    }
+
+    fn encode_inner<P: Packager>(
+        &self,
+        spec: &Spec,
+        p: &P,
+        mut trace: Option<&mut Vec<Segment>>,
+    ) -> Result<Bytes, CodecError> {
         let mut out = BytesMut::with_capacity(128);
+
         out.put_slice(&self.mti.to_ascii());
-        out.put_slice(self.bitmap().to_hex().as_bytes());
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(Segment {
+                kind: SegmentKind::Mti,
+                offset: 0,
+                length: 4,
+                de: None,
+            });
+        }
+
+        let bitmap = self.bitmap();
+        let hex = bitmap.to_hex();
+        out.put_slice(hex.as_bytes());
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(Segment {
+                kind: SegmentKind::PrimaryBitmap,
+                offset: 4,
+                length: 16,
+                de: None,
+            });
+            if hex.len() > 16 {
+                t.push(Segment {
+                    kind: SegmentKind::SecondaryBitmap,
+                    offset: 20,
+                    length: hex.len() - 16,
+                    de: None,
+                });
+            }
+        }
 
         // BTreeMap iterates in key order, which is the ascending field order the
         // wire format requires.
         for (de, value) in &self.fields {
             let def = spec.require(*de)?;
+            let before = out.len();
             p.pack(def, value, &mut out)?;
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(Segment {
+                    kind: SegmentKind::Field,
+                    offset: before,
+                    length: out.len() - before,
+                    de: Some(*de),
+                });
+            }
         }
         Ok(out.freeze())
     }
@@ -88,7 +151,32 @@ impl Message {
         Self::decode_with(buf, spec, &AsciiPackager)
     }
 
+    /// The same message, plus where every byte went.
+    ///
+    /// Produces an identical Message to `decode`, which a proptest asserts. Demo
+    /// only: nothing on the authorization path calls it.
+    pub fn decode_traced(buf: &[u8], spec: &Spec) -> Result<(Message, Trace), CodecError> {
+        let mut segments = Vec::new();
+        let m = Message::decode_inner(buf, spec, &AsciiPackager, Some(&mut segments))?;
+        let trace = Trace { segments };
+        debug_assert!(
+            trace.is_exhaustive(buf.len()),
+            "decode trace is not exhaustive: {:?}",
+            trace.coverage_error(buf.len())
+        );
+        Ok((m, trace))
+    }
+
     pub fn decode_with<P: Packager>(buf: &[u8], spec: &Spec, p: &P) -> Result<Message, CodecError> {
+        Self::decode_inner(buf, spec, p, None)
+    }
+
+    fn decode_inner<P: Packager>(
+        buf: &[u8],
+        spec: &Spec,
+        p: &P,
+        mut trace: Option<&mut Vec<Segment>>,
+    ) -> Result<Message, CodecError> {
         let mti = Mti::parse(buf)?;
         let after_mti = buf.get(4..).ok_or(CodecError::Truncated {
             need: 4,
@@ -100,6 +188,30 @@ impl Message {
             .get(bitmap_len..)
             .ok_or(CodecError::MissingSecondaryBitmap)?;
 
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(Segment {
+                kind: SegmentKind::Mti,
+                offset: 0,
+                length: 4,
+                de: None,
+            });
+            t.push(Segment {
+                kind: SegmentKind::PrimaryBitmap,
+                offset: 4,
+                length: 16,
+                de: None,
+            });
+            if bitmap_len > 16 {
+                t.push(Segment {
+                    kind: SegmentKind::SecondaryBitmap,
+                    offset: 20,
+                    length: bitmap_len - 16,
+                    de: None,
+                });
+            }
+        }
+
+        let mut at = 4 + bitmap_len;
         let mut fields = BTreeMap::new();
         for de in bitmap.iter() {
             // A bitmap claiming a field we do not know about is a message we
@@ -110,6 +222,15 @@ impl Message {
                 need: used,
                 have: rest.len(),
             })?;
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(Segment {
+                    kind: SegmentKind::Field,
+                    offset: at,
+                    length: used,
+                    de: Some(de),
+                });
+            }
+            at += used;
             fields.insert(de, value);
         }
 

@@ -15,6 +15,7 @@ pub mod message;
 pub mod mti;
 pub mod packager;
 pub mod spec;
+pub mod trace;
 
 pub use bitmap::Bitmap;
 pub use currency::Currencies;
@@ -26,3 +27,4 @@ pub use message::Message;
 pub use mti::Mti;
 pub use packager::{AsciiPackager, Packager};
 pub use spec::{FieldDef, Format, LengthRule, Spec};
+pub use trace::{Segment, SegmentKind, Trace};
