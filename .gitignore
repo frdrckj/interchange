@@ -1,0 +1,49 @@
+# Internal. Never goes to GitHub.
+# scripts/check-internal.sh has the same list and enforces it in CI.
+INTERCHANGE_SPEC.md
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.claude/
+.cursor/
+.aider*
+docs/plans/
+plan/
+plans/
+internal/
+.internal/
+*.internal.md
+SCRATCH.md
+NOTES.md
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+delegate-key*
+
+# Rust
+/target/
+**/*.rs.bk
+fuzz/target/
+fuzz/artifacts/
+fuzz/coverage/
+
+# Foundry. lib/ is submodules, so it stays tracked.
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+
+# Runtime
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-*
+/run/
+*.log
+
+.DS_Store

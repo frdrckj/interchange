@@ -1,0 +1,46 @@
+# Over-capture tolerance per merchant category, in basis points.
+#
+# Clearing rarely matches the authorized amount. A restaurant adds a tip, a fuel
+# pump pre-auths a nominal amount then bills the real one. Anything above the
+# tolerance is a B03 break.
+#
+# The same numbers live onchain in SpendingPolicy.sol. The switch declines above
+# tolerance before it ever submits a capture, so the contract check is the
+# backstop, not the primary gate.
+
+default_bps = 0
+
+[[mcc]]
+code = 5812
+name = "eating places and restaurants"
+tolerance_bps = 2000
+
+[[mcc]]
+code = 5813
+name = "drinking places"
+tolerance_bps = 2000
+
+[[mcc]]
+code = 5814
+name = "fast food restaurants"
+tolerance_bps = 2000
+
+[[mcc]]
+code = 5541
+name = "service stations"
+tolerance_bps = 10000
+
+[[mcc]]
+code = 5542
+name = "automated fuel dispensers"
+tolerance_bps = 10000
+
+[[mcc]]
+code = 7011
+name = "lodging"
+tolerance_bps = 1500
+
+[[mcc]]
+code = 7512
+name = "automobile rental"
+tolerance_bps = 1500

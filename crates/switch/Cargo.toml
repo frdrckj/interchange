@@ -1,0 +1,34 @@
+[package]
+name = "switch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iso8583.workspace = true
+ledger.workspace = true
+chain.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+toml.workspace = true
+chrono.workspace = true
+rand.workspace = true
+tiny-keccak.workspace = true
+hex.workspace = true
+clap.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+rand_chacha.workspace = true
+criterion.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

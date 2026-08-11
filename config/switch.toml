@@ -1,0 +1,36 @@
+listen = "127.0.0.1:8583"
+acquirer_id = "12345678901"
+
+[spec]
+fields = "config/spec-ascii.toml"
+currencies = "config/currencies.toml"
+mcc = "config/mcc.toml"
+
+[chain]
+# Anvil only. A public endpoint here is a bug, and the switch refuses to start
+# if the URL is not loopback.
+rpc_url = "http://127.0.0.1:8545"
+vault = "0x0000000000000000000000000000000000000000"
+confirmations = 1
+
+[cache]
+# How stale the balance cache may be before we stop authorizing against it.
+# Past max_staleness_blocks we decline with 91. Inside that window the risk
+# scales with ticket size, so the usable balance is haircut linearly from 0 at
+# a fresh cache up to staleness_haircut_max at the limit. A flat cutoff would
+# decline small safe transactions and approve large risky ones identically.
+max_staleness_blocks = 50
+staleness_haircut_max = 0.25
+
+[limits]
+daily_amount_minor = 500000
+velocity_count = 20
+velocity_window_secs = 3600
+blocked_mccs = [7995, 6011]
+
+[hold]
+# Card networks expect an auth to survive a few days before clearing.
+expiry_secs = 604800
+
+[ledger]
+url = "sqlite://run/interchange.db?mode=rwc"

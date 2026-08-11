@@ -1,0 +1,179 @@
+# ISO 8583 data element table for the ASCII packager.
+#
+# The field table is data, not code. Adding a field means editing this file, and
+# every field here comes from INTERCHANGE_SPEC.md section 4.3. Nothing else is
+# in scope: the decoder rejects a bitmap that claims a DE not listed below.
+#
+# format:  n = numeric, an = alphanumeric, ans = alphanumeric + special,
+#          b = binary (carried as hex ASCII, 2 chars per byte)
+# length:  fixed  -> exactly `size` units
+#          llvar  -> 2-digit length prefix, at most `size` units
+#          lllvar -> 3-digit length prefix, at most `size` units
+# size:    characters for n/an/ans, bytes for b
+#
+# Padding for fixed fields: numeric left-pads with '0', alpha right-pads with
+# spaces. Binary length prefixes count bytes, so a 20-byte DE 55 writes "020"
+# followed by 40 hex characters.
+
+[[fields]]
+de = 2
+name = "primary_account_number"
+format = "n"
+length = "llvar"
+size = 19
+redact = true
+
+[[fields]]
+de = 3
+name = "processing_code"
+format = "n"
+length = "fixed"
+size = 6
+
+[[fields]]
+de = 4
+name = "amount_transaction"
+format = "n"
+length = "fixed"
+size = 12
+
+[[fields]]
+de = 6
+name = "amount_cardholder_billing"
+format = "n"
+length = "fixed"
+size = 12
+
+[[fields]]
+de = 7
+name = "transmission_date_time"
+format = "n"
+length = "fixed"
+size = 10
+
+[[fields]]
+de = 11
+name = "stan"
+format = "n"
+length = "fixed"
+size = 6
+
+[[fields]]
+de = 12
+name = "local_transaction_time"
+format = "n"
+length = "fixed"
+size = 6
+
+[[fields]]
+de = 13
+name = "local_transaction_date"
+format = "n"
+length = "fixed"
+size = 4
+
+[[fields]]
+de = 14
+name = "expiration_date"
+format = "n"
+length = "fixed"
+size = 4
+
+[[fields]]
+de = 18
+name = "merchant_category_code"
+format = "n"
+length = "fixed"
+size = 4
+
+[[fields]]
+de = 22
+name = "pos_entry_mode"
+format = "n"
+length = "fixed"
+size = 3
+
+[[fields]]
+de = 37
+name = "retrieval_reference_number"
+format = "an"
+length = "fixed"
+size = 12
+
+[[fields]]
+de = 38
+name = "authorization_id_response"
+format = "an"
+length = "fixed"
+size = 6
+
+[[fields]]
+de = 39
+name = "response_code"
+format = "an"
+length = "fixed"
+size = 2
+
+[[fields]]
+de = 41
+name = "card_acceptor_terminal_id"
+format = "ans"
+length = "fixed"
+size = 8
+
+[[fields]]
+de = 42
+name = "card_acceptor_id_code"
+format = "ans"
+length = "fixed"
+size = 15
+
+[[fields]]
+de = 43
+name = "card_acceptor_name_location"
+format = "ans"
+length = "fixed"
+size = 40
+
+[[fields]]
+de = 49
+name = "currency_code_transaction"
+format = "n"
+length = "fixed"
+size = 3
+
+[[fields]]
+de = 51
+name = "currency_code_cardholder_billing"
+format = "n"
+length = "fixed"
+size = 3
+
+[[fields]]
+de = 52
+name = "pin_block"
+format = "b"
+length = "fixed"
+size = 8
+redact = true
+
+[[fields]]
+de = 54
+name = "additional_amounts"
+format = "ans"
+length = "lllvar"
+size = 120
+
+[[fields]]
+de = 55
+name = "icc_data"
+format = "b"
+length = "lllvar"
+size = 255
+
+[[fields]]
+de = 90
+name = "original_data_elements"
+format = "n"
+length = "fixed"
+size = 42

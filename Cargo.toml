@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/iso8583",
+    "crates/ledger",
+    "crates/chain",
+    "crates/switch",
+    "crates/recon",
+    "crates/terminal-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+iso8583 = { path = "crates/iso8583" }
+ledger = { path = "crates/ledger" }
+chain = { path = "crates/chain" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util", "signal"] }
+bytes = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+hex = "0.4"
+tiny-keccak = { version = "2", features = ["keccak"] }
+rand = "0.9"
+rand_chacha = "0.9"
+async-trait = "0.1"
+
+alloy = { version = "1", features = ["full", "node-bindings"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "migrate"] }
+
+proptest = "1"
+criterion = { version = "0.7", features = ["html_reports"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Benchmarks measure the auth path, so the profile they run under has to be the
+# release profile, debug symbols included so criterion output is readable.
+[profile.bench]
+debug = true

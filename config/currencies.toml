@@ -1,0 +1,35 @@
+# ISO 4217 numeric code to minor-unit exponent.
+#
+# DE 4 is expressed in minor units of DE 49, and the exponent is not always 2.
+# Dividing by 100 is wrong for JPY (0) and KWD (3). Every amount conversion in
+# this repo goes through this table.
+#
+# `exponent` is the number of decimal places. `token_exponent` is what the
+# settlement token uses (MockUSDC is 6dp), so a USD 1234 becomes 12_340_000.
+
+token_exponent = 6
+
+[[currency]]
+code = 840
+alpha = "USD"
+exponent = 2
+
+[[currency]]
+code = 978
+alpha = "EUR"
+exponent = 2
+
+[[currency]]
+code = 392
+alpha = "JPY"
+exponent = 0
+
+[[currency]]
+code = 414
+alpha = "KWD"
+exponent = 3
+
+[[currency]]
+code = 360
+alpha = "IDR"
+exponent = 2

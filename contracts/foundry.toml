@@ -1,0 +1,29 @@
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+# Submodules live at the repo root because that is where git puts them.
+libs = ["../lib"]
+solc = "0.8.28"
+optimizer = true
+optimizer_runs = 200
+via_ir = false
+bytecode_hash = "none"
+
+[fuzz]
+runs = 256
+
+[invariant]
+runs = 256
+depth = 50
+# The handler bounds its own inputs, so a revert means the handler is wrong and
+# we want to see it rather than silently skip the run.
+fail_on_revert = true
+call_override = false
+
+[fmt]
+line_length = 100
+tab_width = 4
+bracket_spacing = false
+int_types = "long"

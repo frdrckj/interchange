@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Blocks a commit that stages internal files or key material.
+# Install with `just hooks`. Hooks don't travel with a clone, so CI runs
+# check-internal.sh as the real gate.
+
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+staged=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -z "$staged" ] && exit 0
+
+INTERNAL_RE='^(INTERCHANGE_SPEC|CLAUDE|AGENTS|GEMINI|SCRATCH|NOTES)\.md$'
+INTERNAL_RE+='|^\.(claude|cursor|internal)/|^\.aider'
+INTERNAL_RE+='|^docs/plans/|^plans?/|^internal/'
+INTERNAL_RE+='|\.internal\.md$'
+INTERNAL_RE+='|^\.env(\.|$)'
+INTERNAL_RE+='|\.(key|pem|p12)$'
+INTERNAL_RE+='|^delegate-key'
+
+offenders=$(printf '%s\n' "$staged" | grep -v '^\.env\.example$' | grep -E "$INTERNAL_RE")
+if [ -n "$offenders" ]; then
+  echo "pre-commit: these are internal only, unstage them" >&2
+  printf '  %s\n' $offenders >&2
+  exit 1
+fi
+
+# Check the staged blob, not the working tree, so a stashed fix doesn't sneak past.
+for f in $staged; do
+  case "$f" in *.lock|*.hex|*golden*) continue ;; esac
+  blob=$(git show ":$f" 2>/dev/null) || continue
+  if printf '%s' "$blob" | grep -qE '(^|[^0-9a-fA-Fx])(0x)?[0-9a-fA-F]{64}([^0-9a-fA-F]|$)'; then
+    echo "pre-commit: possible private key in $f" >&2
+    exit 1
+  fi
+  if printf '%s' "$blob" | grep -q 'BEGIN [A-Z ]*PRIVATE KEY'; then
+    echo "pre-commit: PEM private key in $f" >&2
+    exit 1
+  fi
+done
