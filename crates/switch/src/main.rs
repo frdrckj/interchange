@@ -135,6 +135,17 @@ async fn main() -> anyhow::Result<()> {
         "chain connected"
     );
 
+    // The switch's own books. Opened before serving so a failure here is a
+    // startup error rather than a silent gap discovered at reconciliation.
+    std::fs::create_dir_all("run").ok();
+    let books = Arc::new(
+        ledger::LedgerStore::open(&cfg.ledger.url)
+            .await
+            .with_context(|| format!("opening the ledger at {}", cfg.ledger.url))?,
+    );
+    tracing::info!(url = %cfg.ledger.url, "ledger open");
+    ctx = ctx.with_ledger(Arc::clone(&books));
+
     let (settle_tx, settle_rx) = tokio::sync::mpsc::channel(switch::settle::SETTLE_QUEUE);
     let ctx = Arc::new(ctx.with_chain(chain.clone()).with_settle_queue(settle_tx));
     tokio::spawn(switch::settle::settlement_worker(

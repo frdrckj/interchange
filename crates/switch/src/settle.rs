@@ -135,6 +135,144 @@ pub async fn settlement_worker(
     }
 }
 
+// --------------------------------------------------------------- the books
+//
+// The switch's own double entry record, written from here and never from the
+// authorization path. A SQLite write inside the issuer window would put disk
+// latency back on the hot path, which is the coupling the settlement queue
+// exists to remove.
+//
+// None of these can fail the settlement. The chain is the authority on money;
+// this is bookkeeping, and a bookkeeping error that took down a settlement
+// would be a worse outcome than a gap in the books. Every failure is logged
+// loudly instead, and reconciliation is what notices.
+
+/// Open the hold in the books before the lock is submitted.
+///
+/// Status is Pending rather than Active on purpose: the acquirer already has
+/// the approval, but nothing onchain backs it yet, and that gap is the whole
+/// subject of this project. It becomes Active on confirmation and Exposed if
+/// the lock never lands.
+async fn book_hold(ctx: &Context, job: &AfterResponse) {
+    let Some(store) = ctx.ledger.as_ref() else {
+        return;
+    };
+    let AfterResponse::SubmitLock {
+        auth_id,
+        account,
+        mcc,
+        rrn,
+        stan,
+        auth_code,
+        amount_minor,
+        currency,
+        expiry_unix,
+        pan_token,
+        ..
+    } = job
+    else {
+        return;
+    };
+
+    let now = ctx.clock.now().to_rfc3339();
+    let token = pan_token.to_hex();
+    let address = format!("{account:#x}");
+    if let Err(e) = store.upsert_account(&token, &address, &now).await {
+        error!(error = %e, "could not open the account in the ledger");
+        return;
+    }
+
+    let tol = ctx.mcc.tolerance_bps(*mcc) as i64;
+    let record = ledger::HoldRecord {
+        auth_id: format!("{auth_id:#x}"),
+        rrn: rrn.clone(),
+        stan: stan.clone(),
+        acquirer_id: ctx.acquirer_id.clone(),
+        pan_token: token,
+        address,
+        amount_minor: *amount_minor,
+        max_capture_minor: amount_minor.saturating_mul(10_000 + tol) / 10_000,
+        currency: *currency,
+        mcc: *mcc,
+        expiry: *expiry_unix as i64,
+        auth_code: auth_code.clone(),
+        status: ledger::HoldStatus::Pending,
+        captured_minor: 0,
+        exposed_minor: 0,
+        chain_tx: None,
+    };
+    if let Err(e) = store.record_hold(&record, &now).await {
+        error!(%rrn, error = %e, "could not write the hold to the ledger");
+    }
+}
+
+async fn book_confirmed(
+    ctx: &Context,
+    auth_id: alloy::primitives::B256,
+    tx: alloy::primitives::B256,
+) {
+    let Some(store) = ctx.ledger.as_ref() else {
+        return;
+    };
+    let id = format!("{auth_id:#x}");
+    let now = ctx.clock.now().to_rfc3339();
+    if let Err(e) = store
+        .set_status(&id, ledger::HoldStatus::Active, &now)
+        .await
+    {
+        error!(auth_id = %id, error = %e, "could not mark the hold active");
+    }
+    if let Err(e) = store.set_chain_tx(&id, &format!("{tx:#x}")).await {
+        error!(auth_id = %id, error = %e, "could not record the lock transaction");
+    }
+}
+
+/// Park the shortfall against the exposure account, which is where the
+/// reconciliation report goes looking for it.
+async fn book_exposure(ctx: &Context, auth_id: alloy::primitives::B256, amount_minor: i64) {
+    let Some(store) = ctx.ledger.as_ref() else {
+        return;
+    };
+    let id = format!("{auth_id:#x}");
+    if let Err(e) = store
+        .record_exposure(&id, amount_minor, &ctx.clock.now().to_rfc3339())
+        .await
+    {
+        error!(auth_id = %id, error = %e, "could not book the exposure");
+    }
+}
+
+async fn book_capture(ctx: &Context, auth_id: alloy::primitives::B256, amount_minor: i64) {
+    let Some(store) = ctx.ledger.as_ref() else {
+        return;
+    };
+    let id = format!("{auth_id:#x}");
+    if let Err(e) = store
+        .record_capture(&id, amount_minor, &ctx.clock.now().to_rfc3339())
+        .await
+    {
+        error!(auth_id = %id, error = %e, "could not book the capture");
+    }
+}
+
+async fn book_unwind(
+    ctx: &Context,
+    auth_id: alloy::primitives::B256,
+    kind: ledger::EntryKind,
+    status: ledger::HoldStatus,
+) {
+    let Some(store) = ctx.ledger.as_ref() else {
+        return;
+    };
+    let id = format!("{auth_id:#x}");
+    if let Err(e) = store
+        .record_unwind(&id, kind, status, &ctx.clock.now().to_rfc3339())
+        .await
+    {
+        error!(auth_id = %id, error = %e, "could not unwind the hold in the ledger");
+    }
+}
+
 // --------------------------------------------------------------- demo stream
 //
 // Every one of these is a no-op unless the switch was started with --demo. The
@@ -269,6 +407,13 @@ pub async fn settle(ctx: &Context, job: AfterResponse, out: &Outbound) {
                         ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed),
                         started.elapsed().as_millis() as u64,
                     );
+                    book_unwind(
+                        ctx,
+                        auth_id,
+                        ledger::EntryKind::Release,
+                        ledger::HoldStatus::Released,
+                    )
+                    .await;
                     emit_hold(ctx, auth_id, "released");
                 }
                 Err(e) => {
@@ -330,6 +475,7 @@ async fn settle_capture(ctx: &Context, job: AfterResponse) {
                     ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed),
                     started.elapsed().as_millis() as u64,
                 );
+                book_capture(ctx, auth_id, amount_minor).await;
                 if closes {
                     ctx.holds.close(auth_id);
                 }
@@ -402,6 +548,8 @@ async fn settle_lock(ctx: &Context, job: AfterResponse, out: &Outbound) {
         return;
     };
 
+    book_hold(ctx, &job).await;
+
     emit_submitted(
         ctx,
         auth_id,
@@ -423,6 +571,7 @@ async fn settle_lock(ctx: &Context, job: AfterResponse, out: &Outbound) {
                 .await
                 .unwrap_or_else(|_| ctx.chain_head.load(std::sync::atomic::Ordering::Relaxed));
             ctx.holds.confirm(auth_id, at);
+            book_confirmed(ctx, auth_id, tx).await;
             emit_confirmed(
                 ctx,
                 auth_id,
@@ -437,6 +586,7 @@ async fn settle_lock(ctx: &Context, job: AfterResponse, out: &Outbound) {
             // Spec section 5.3. The acquirer holds an approval nothing backs.
             ctx.exposure
                 .record(auth_id, amount_token, &rrn, &stan, &reason);
+            book_exposure(ctx, auth_id, amount_minor).await;
             emit_failed(
                 ctx,
                 auth_id,

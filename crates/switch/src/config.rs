@@ -15,6 +15,25 @@ pub struct Config {
     pub cache: crate::cache::CacheConfig,
     pub limits: Limits,
     pub hold: HoldConfig,
+    #[serde(default)]
+    pub ledger: LedgerConfig,
+}
+
+/// Where the switch keeps its own books.
+///
+/// The config file has carried this section for a while; until now nothing
+/// read it, so the ledger existed and was never written to.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LedgerConfig {
+    pub url: String,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        LedgerConfig {
+            url: "sqlite://run/interchange.db?mode=rwc".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

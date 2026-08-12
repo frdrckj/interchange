@@ -99,6 +99,10 @@ pub struct Context {
     /// The explainer's event stream. None unless the switch was started with
     /// --demo, and when it is None nothing is emitted and nothing is traced.
     pub demo: Option<Arc<crate::demo::EventBus>>,
+    /// The switch's own books. Written from the settlement worker, never from
+    /// the authorization path: a SQLite write inside the issuer window would
+    /// reintroduce exactly the coupling the queue exists to remove.
+    pub ledger: Option<Arc<ledger::LedgerStore>>,
 }
 
 impl std::fmt::Debug for Context {
@@ -486,6 +490,7 @@ impl Context {
             retry: crate::settle::RetryPolicy::default(),
             settle_tx: None,
             demo: None,
+            ledger: None,
         }
     }
 
@@ -516,6 +521,11 @@ impl Context {
 
     pub fn with_retry(mut self, r: crate::settle::RetryPolicy) -> Self {
         self.retry = r;
+        self
+    }
+
+    pub fn with_ledger(mut self, store: Arc<ledger::LedgerStore>) -> Self {
+        self.ledger = Some(store);
         self
     }
 
